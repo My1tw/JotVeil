@@ -36,14 +36,15 @@ class BackupArchiveTest {
         val password = "jotveil-test-password".toCharArray()
         val originalTitle = "JotVeil test private title $id"
         val originalBody = "JotVeil test private body $id"
-        val group = Category(newId(), "Private category $id")
+        val group = Category(newId(), "Private category $id", pinnedAt = 123L)
         val bytes = sampleImage()
         val backup = File(directory, "backup.zip")
         try {
             NoteStore(sourceContext, aliases[0]).use { source ->
                 source.saveCategory(group)
                 val noteId = newId()
-                val note = Note(noteId, noteId, title = originalTitle, body = originalBody, category = group.id)
+                val note = Note(noteId, noteId, title = originalTitle, body = originalBody, category = group.id,
+                    pinnedAt = 234L, imageOffsets = listOf(3))
                 source.saveNote(note, emptyList(), listOf({ bytes }))
                 backup.outputStream().use { BackupArchive(source).export(it, password) }
             }
@@ -81,11 +82,14 @@ class BackupArchiveTest {
                 assertEquals(emptyList<Category>(), target.categories())
 
                 assertEquals(RestoreResult(1, 1), restore.restore(backup, password))
+                assertEquals(listOf(group), target.categories())
                 assertEquals(RestoreResult(0, 0), restore.restore(backup, password))
                 val imported = target.notes().single { it.id != localId }
                 assertEquals(originalTitle, imported.title)
                 assertEquals(originalBody, imported.body)
                 assertEquals(group.id, imported.category)
+                assertEquals(234L, imported.pinnedAt)
+                assertEquals(listOf(3), imported.imageOffsets)
                 assertArrayEquals(bytes, target.image(imported.id, imported.images.single()))
 
                 target.putNote(imported.copy(title = "edited"))

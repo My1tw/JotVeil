@@ -35,7 +35,7 @@ internal fun digest(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes), android.util.Base64.NO_WRAP
     )
 
-internal data class Category(val id: String, val name: String)
+internal data class Category(val id: String, val name: String, val pinnedAt: Long = 0)
 
 internal data class Attachment(val id: String, val hash: String)
 
@@ -47,8 +47,13 @@ internal data class Note(
     val category: String? = null,
     val created: Long = System.currentTimeMillis(),
     val updated: Long = created,
-    val images: List<Attachment> = emptyList()
+    val images: List<Attachment> = emptyList(),
+    val pinnedAt: Long = 0,
+    val imageOffsets: List<Int>? = null
 ) {
+    val inlineImageOffsets: List<Int>
+        get() = imageOffsets ?: List(images.size) { body.length }
+
     fun encode(): ByteArray = JSONObject()
         .put("id", id)
         .put("origin", origin)
@@ -57,6 +62,8 @@ internal data class Note(
         .put("category", category ?: JSONObject.NULL)
         .put("created", created)
         .put("updated", updated)
+        .put("pinnedAt", pinnedAt)
+        .put("imageOffsets", imageOffsets?.let { JSONArray(it) } ?: JSONObject.NULL)
         .put("images", JSONArray().apply {
             images.forEach { put(JSONObject().put("id", it.id).put("hash", it.hash)) }
         })
@@ -75,15 +82,29 @@ internal data class Note(
                 }
             }
             require(images.distinctBy { it.id }.size == images.size)
+            val body = json.getString("body").also { require(it.length <= MAX_BODY) }
+            val offsets = json.optJSONArray("imageOffsets")?.let { array ->
+                require(array.length() == images.size)
+                List(array.length()) { index ->
+                    array.getInt(index).also { offset ->
+                        require(offset in 0..body.length)
+                        require(offset == 0 || offset == body.length ||
+                            !(body[offset - 1].isHighSurrogate() && body[offset].isLowSurrogate()))
+                        if (index > 0) require(offset >= array.getInt(index - 1))
+                    }
+                }
+            }
             return Note(
                 checkedId(json.getString("id")),
                 checkedId(json.getString("origin")),
                 json.getString("title").also { require(it.length <= MAX_TITLE) },
-                json.getString("body").also { require(it.length <= MAX_BODY) },
+                body,
                 if (json.isNull("category")) null else checkedId(json.getString("category")),
                 json.getLong("created"),
                 json.getLong("updated"),
-                images
+                images,
+                json.optLong("pinnedAt", 0L).also { require(it >= 0) },
+                offsets
             )
         }
     }

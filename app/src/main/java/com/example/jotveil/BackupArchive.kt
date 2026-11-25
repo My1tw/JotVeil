@@ -33,7 +33,7 @@ internal class BackupArchive(private val store: NoteStore) {
                 .put("notes", notes.size).toString().toByteArray())
             categories.forEachIndexed { index, category ->
                 writeSecret("categories/$index", JSONObject().put("id", category.id)
-                    .put("name", category.name).toString().toByteArray())
+                    .put("name", category.name).put("pinnedAt", category.pinnedAt).toString().toByteArray())
             }
             notes.forEachIndexed { index, note ->
                 writeSecret("notes/$index", note.encode())
@@ -73,10 +73,12 @@ internal class BackupArchive(private val store: NoteStore) {
                 val json = JSONObject(readSecret("categories/$position", 1024).decodeToString())
                 val id = checkedId(json.getString("id"))
                 val name = json.getString("name")
+                val pinnedAt = json.optLong("pinnedAt", 0L)
                 require(name.isNotBlank() && name.length <= MAX_CATEGORY)
+                require(pinnedAt >= 0)
                 require(id !in categoryMap)
                 val category = existingCategories.firstOrNull { it.name.equals(name, true) }
-                    ?: Category(if (existingCategories.any { it.id == id }) newId() else id, name)
+                    ?: Category(if (existingCategories.any { it.id == id }) newId() else id, name, pinnedAt)
                         .also {
                             store.saveCategory(it)
                             existingCategories.add(it)
@@ -94,6 +96,7 @@ internal class BackupArchive(private val store: NoteStore) {
                 val duplicate = store.notes(note.origin).any { existing ->
                     existing.title == note.title && existing.body == note.body &&
                         existing.category == note.category &&
+                        existing.inlineImageOffsets == note.inlineImageOffsets &&
                         existing.images.map { it.hash } == note.images.map { it.hash }
                 }
                 val id = if (note.id in used) newId() else note.id

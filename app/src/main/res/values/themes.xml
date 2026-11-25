@@ -1,19 +1,35 @@
-<resources xmlns:tools="http://schemas.android.com/tools">
-    <!-- Base application theme. -->
+<resources>
     <style name="Theme.JotVeil" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <!-- Primary brand color. -->
-        <item name="colorPrimary">#295D4A</item>
-        <item name="colorPrimaryVariant">#204A3B</item>
-        <item name="colorOnPrimary">@color/white</item>
-        <!-- Secondary brand color. -->
-        <item name="colorSecondary">#295D4A</item>
-        <item name="colorSecondaryVariant">#204A3B</item>
-        <item name="colorOnSecondary">@color/white</item>
-        <item name="colorSurface">#F1F4EE</item>
-        <item name="colorOnSurface">#17251E</item>
-        <item name="android:windowBackground">#FAFBF7</item>
-        <!-- Status bar color. -->
-        <item name="android:statusBarColor">?attr/colorPrimaryVariant</item>
-        <!-- Customize your theme here. -->
+        <item name="colorPrimary">@color/note_action</item>
+        <item name="colorPrimaryVariant">@color/note_action</item>
+        <item name="colorOnPrimary">@color/note_surface</item>
+        <item name="colorSecondary">@color/note_accent</item>
+        <item name="colorOnSecondary">@color/note_accent_ink</item>
+        <item name="colorSurface">@color/note_surface</item>
+        <item name="colorOnSurface">@color/note_ink</item>
+        <item name="android:windowBackground">@color/note_canvas</item>
+    </style>
+
+    <style name="ThemeOverlay.JotVeil.MoveSheet" parent="ThemeOverlay.MaterialComponents.BottomSheetDialog">
+        <item name="bottomSheetStyle">@style/Widget.JotVeil.MoveSheet</item>
+        <item name="enableEdgeToEdge">true</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
+    <style name="Widget.JotVeil.MoveSheet" parent="Widget.MaterialComponents.BottomSheet.Modal">
+        <item name="backgroundTint">@color/note_canvas</item>
+        <item name="shapeAppearanceOverlay">@style/ShapeAppearanceOverlay.JotVeil.MoveSheet</item>
+        <item name="shouldRemoveExpandedCorners">false</item>
+        <item name="paddingBottomSystemWindowInsets">true</item>
+        <item name="paddingLeftSystemWindowInsets">true</item>
+        <item name="paddingRightSystemWindowInsets">true</item>
+    </style>
+
+    <style name="ShapeAppearanceOverlay.JotVeil.MoveSheet" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSizeTopLeft">28dp</item>
+        <item name="cornerSizeTopRight">28dp</item>
+        <item name="cornerSizeBottomLeft">0dp</item>
+        <item name="cornerSizeBottomRight">0dp</item>
     </style>
 </resources>
