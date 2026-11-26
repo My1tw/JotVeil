@@ -9,10 +9,13 @@ import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.inspector.WindowInspector
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.ImageView
+import android.text.Spanned
+import android.text.style.BackgroundColorSpan
 import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -28,13 +31,168 @@ import java.io.File
 @RunWith(AndroidJUnit4::class)
 class NoteEditorTest {
     @Test
+    fun tapsAtTheEndOfAnAutomaticallyWrappedLine() {
+        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            await(scenario) { it.control("新建笔记")?.performClick() == true }
+            await(scenario) { root ->
+                val field = root.field("写下你的笔记") as? NoteBodyField ?: return@await false
+                field.requestFocus()
+                field.setText("自动换行定位测试".repeat(12))
+                true
+            }
+            await(scenario) { root ->
+                val field = root.field("写下你的笔记") as? NoteBodyField ?: return@await false
+                val layout = field.layout ?: return@await false
+                if (layout.lineCount < 2 || field.isLayoutRequested) return@await false
+                val x = field.totalPaddingLeft + layout.getLineRight(0)
+                val y = field.totalPaddingTop + layout.getLineBaseline(0).toFloat()
+                field.textCursorDrawable = android.graphics.drawable.ColorDrawable(android.graphics.Color.MAGENTA)
+                tapField(field, x, y)
+                assertEquals(layout.getLineEnd(0), field.selectionStart)
+                assertEquals(0, field.tappedCaret?.line)
+                assertEquals(android.graphics.Color.MAGENTA, editorPixel(field, x, y))
+                true
+            }
+        }
+    }
+
+    private fun tapField(field: EditText, x: Float, y: Float) {
+        val now = SystemClock.uptimeMillis()
+        listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP).forEach { action ->
+            val event = MotionEvent.obtain(now, now, action, x, y, 0)
+            try { field.dispatchTouchEvent(event) } finally { event.recycle() }
+        }
+    }
+
+    private fun editorPixel(field: EditText, x: Float, y: Float): Int {
+        val pixel = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        return try {
+            val canvas = android.graphics.Canvas(pixel)
+            canvas.translate(-x.toInt().toFloat(), -y.toInt().toFloat())
+            field.draw(canvas)
+            pixel.getPixel(0, 0)
+        } finally {
+            pixel.recycle()
+        }
+    }
+
+    @Test
+    fun searchesTitlesAndBodiesAndReusesTheConfiguredTimeOrder() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val preferences = context.getSharedPreferences("interface", android.content.Context.MODE_PRIVATE)
+        val oldOrder = preferences.getBoolean("sortByModified", false)
+        val hadOrder = preferences.contains("sortByModified")
+        val suffix = newId().take(8)
+        val folder = Category(newId(), "Search-$suffix")
+        val exactId = newId()
+        val olderId = newId()
+        val newerId = newId()
+        val exact = "Match-$suffix"
+        val older = "早创建"
+        val newer = "晚创建"
+        NoteStore(context).use { store ->
+            try {
+                preferences.edit().putBoolean("sortByModified", false).commit()
+                store.saveCategory(folder)
+                store.saveNote(Note(exactId, exactId, exact, category = folder.id, created = 1L), emptyList(), emptyList())
+                store.saveNote(Note(olderId, olderId, older, "普通首行\nprefix $exact suffix", folder.id, 2L, 5L),
+                    emptyList(), emptyList())
+                val laterMatches = "前面的内容\n".repeat(70) + "${exact.uppercase()}\n再匹配 $exact"
+                store.saveNote(Note(newerId, newerId, newer, laterMatches, folder.id, 3L, 4L),
+                    emptyList(), emptyList())
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    await(scenario) { it.text(folder.name)?.performClick() == true }
+                    await(scenario) { root ->
+                        root.views().filterIsInstance<RecyclerView>().single().cardTitles() == listOf(newer, older, exact)
+                    }
+                    fun searchForExactMatch(expected: List<String>) {
+                        await(scenario) { it.control("搜索")?.performClick() == true }
+                        await(scenario) { root ->
+                            val field = root.field("搜索标题或正文") ?: return@await false
+                            field.setText(exact.lowercase())
+                            field.onEditorAction(EditorInfo.IME_ACTION_SEARCH)
+                            true
+                        }
+                        await(scenario) { root ->
+                            val list = root.views().filterIsInstance<RecyclerView>().single()
+                            if (list.cardTitles() != expected) return@await false
+                            val exactCard = list.findContainingItemView(root.text(exact)!!)!!
+                            val matchedTitle = exactCard.views().filterIsInstance<TextView>().first().text
+                            val bodyCard = list.findContainingItemView(root.text(older)!!)!!
+                            val matchedBody = bodyCard.views().filterIsInstance<TextView>().elementAt(1).text
+                            assertTrue(matchedBody.toString().contains(exact))
+                            listOf(matchedTitle, matchedBody).forEach { value ->
+                                val spanned = value as Spanned
+                                val span = spanned.getSpans(0, spanned.length, BackgroundColorSpan::class.java).single()
+                                assertEquals(exact, spanned.subSequence(spanned.getSpanStart(span), spanned.getSpanEnd(span)).toString())
+                            }
+                            true
+                        }
+                    }
+                    searchForExactMatch(listOf(exact, newer, older))
+                    await(scenario) { it.tapListItem(newer) }
+                    await(scenario) { root ->
+                        val field = root.field("写下你的笔记") ?: return@await false
+                        val scroll = root.views().filterIsInstance<android.widget.ScrollView>().single()
+                        if (scroll.scrollY <= 0) return@await false
+                        val highlights = field.text.getSpans(0, field.length(), EditorSearchHighlight::class.java)
+                        assertEquals(2, highlights.size)
+                        assertEquals(laterMatches.indexOf(exact, ignoreCase = true), field.selectionStart)
+                        assertTrue(root.control("保存") == null)
+                        root.control("返回")?.performClick() == true
+                    }
+                    await(scenario) { root ->
+                        root.field("搜索标题或正文")?.text?.toString() == exact.lowercase() &&
+                            root.control("退出搜索")?.performClick() == true
+                    }
+                    await(scenario) { it.control("更多")?.performClick() == true }
+                    await(scenario) { root ->
+                        WindowInspector.getGlobalWindowViews().any { popup ->
+                            popup !== root && popup.control("备份与恢复")?.performClick() == true
+                        }
+                    }
+                    await(scenario) { root ->
+                        WindowInspector.getGlobalWindowViews().any { sheet ->
+                            sheet !== root && sheet.text("从 ZIP 导入") != null &&
+                                (sheet.text("导出完整 ZIP")?.parent?.parent as? View)?.performClick() == true
+                        }
+                    }
+                    await(scenario) { root ->
+                        WindowInspector.getGlobalWindowViews().any { dialog ->
+                            dialog !== root && dialog.field("备份密码") != null &&
+                                dialog.findViewById<View>(android.R.id.button2)?.performClick() == true
+                        }
+                    }
+                    await(scenario) { it.control("更多")?.performClick() == true }
+                    await(scenario) { root ->
+                        WindowInspector.getGlobalWindowViews().any { popup ->
+                            popup !== root && popup.control("按修改时间排序")?.performClick() == true
+                        }
+                    }
+                    await(scenario) { root ->
+                        root.views().filterIsInstance<RecyclerView>().single().cardTitles() == listOf(older, newer, exact)
+                    }
+                    searchForExactMatch(listOf(exact, older, newer))
+                }
+                assertTrue(preferences.getBoolean("sortByModified", false))
+            } finally {
+                preferences.edit().apply {
+                    if (hadOrder) putBoolean("sortByModified", oldOrder) else remove("sortByModified")
+                }.commit()
+                store.deleteNotes(setOf(exactId, olderId, newerId))
+                store.deleteCategory(folder.id)
+            }
+        }
+    }
+
+    @Test
     fun insertsPicturesAtTheCursorAndDeletesAnInlinePictureWithBackspace() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val folder = Category(newId(), "Inline ${newId()}")
         val title = "Inline images ${newId()}"
         val photos = listOf(android.graphics.Color.RED, android.graphics.Color.BLUE).map { color ->
             File.createTempFile("inline-test-", ".png", context.cacheDir).also { file ->
-                val bitmap = Bitmap.createBitmap(32, 24, Bitmap.Config.ARGB_8888)
+                val bitmap = Bitmap.createBitmap(480, 1440, Bitmap.Config.ARGB_8888)
                 try {
                     bitmap.eraseColor(color)
                     file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
@@ -63,9 +221,48 @@ class NoteEditorTest {
                         if (spans.size != 2 || spans.any { it.bitmap == null } || field.isLayoutRequested) {
                             return@await false
                         }
-                        assertEquals(listOf(2, 3), spans.map(field.text::getSpanStart).sorted())
+                        val positions = spans.map(field.text::getSpanStart).sorted()
+                        assertEquals(listOf(3, 5), positions)
+                        assertTrue(root.views().filterIsInstance<TextView>().any { it.text.endsWith("|  4字") })
+                        val first = spans.first()
+                        val metrics = android.graphics.Paint.FontMetricsInt()
+                        assertEquals(field.width - field.compoundPaddingLeft - field.compoundPaddingRight,
+                            first.getSize(field.paint, field.text, positions[0], positions[0] + 1, metrics))
+                        assertTrue(-metrics.ascent >= (first.width - 2 * first.horizontalInset) * 3)
                         val layout = field.layout ?: return@await false
-                        assertTrue(layout.getLineForOffset(2) < layout.getLineForOffset(3))
+                        positions.forEach { start ->
+                            val imageLine = layout.getLineForOffset(start)
+                            assertEquals(start, layout.getLineStart(imageLine))
+                            assertEquals(start + 2, layout.getLineEnd(imageLine))
+                        }
+                        assertTrue(layout.getLineForOffset(positions[0]) < layout.getLineForOffset(positions[1]))
+                        assertTrue(first.bitmap!!.width >= minOf(first.width, 480) - 2)
+                        val editor = field as NoteBodyField
+                        val line = layout.getLineForOffset(positions[0])
+                        val y = field.totalPaddingTop + (layout.getLineTop(line) + layout.getLineBottom(line)) / 2f
+                        field.textCursorDrawable = android.graphics.drawable.ColorDrawable(android.graphics.Color.MAGENTA)
+                        tapField(field, 3f, y)
+                        val left = editor.tappedCaret!!.x
+                        assertTrue(left < layout.getLineLeft(line) + first.horizontalInset)
+                        assertEquals(android.graphics.Color.MAGENTA, editorPixel(field, field.totalPaddingLeft + left, y))
+                        tapField(field, field.width - 3f, y)
+                        val right = editor.tappedCaret!!.x
+                        assertTrue(right > layout.getLineRight(line) - first.horizontalInset)
+                        assertEquals(android.graphics.Color.MAGENTA, editorPixel(field, field.totalPaddingLeft + right, y))
+                        val baseline = field.totalPaddingTop + layout.getLineBaseline(line)
+                        val top = baseline - first.displayHeight()
+                        assertEquals(android.graphics.Color.MAGENTA,
+                            editorPixel(field, field.totalPaddingLeft + right, top + 4f))
+                        assertEquals(android.graphics.Color.MAGENTA,
+                            editorPixel(field, field.totalPaddingLeft + right, baseline - 4f))
+                        val now = SystemClock.uptimeMillis()
+                        listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_CANCEL).forEach { action ->
+                            val event = MotionEvent.obtain(now, now, action, field.width - 3f, y, 0)
+                            try { field.dispatchTouchEvent(event) } finally { event.recycle() }
+                        }
+                        assertEquals(right, editor.tappedCaret!!.x, 0f)
+                        assertEquals(android.graphics.Color.RED,
+                            editorPixel(field, field.totalPaddingLeft + (left + right) / 2f, y))
                         root.control("保存")?.performClick() == true
                     }
                     await(scenario) { it.tapListItem(title) }
@@ -78,7 +275,9 @@ class NoteEditorTest {
                         val spans = field.text.getSpans(0, field.length(), InlineImageSpan::class.java)
                         if (spans.size != 2 || spans.any { it.bitmap == null }) return@await false
                         field.requestFocus()
-                        field.setSelection(3)
+                        val firstEnd = spans.minOf(field.text::getSpanEnd)
+                        assertTrue(field.text.isImageLineBreak(firstEnd))
+                        field.setSelection(firstEnd + 1)
                         val keyboard = field.onCreateInputConnection(EditorInfo()) ?: return@await false
                         assertTrue(keyboard.deleteSurroundingText(1, 0))
                         assertEquals(1, field.text.getSpans(0, field.length(), InlineImageSpan::class.java).size)
@@ -95,6 +294,73 @@ class NoteEditorTest {
                 store.deleteNotes(store.notes().filter { it.title == title }.mapTo(mutableSetOf()) { it.id })
                 store.deleteCategory(folder.id)
                 photos.forEach(File::delete)
+            }
+        }
+    }
+
+    @Test
+    fun usesCreationOrderAndShowsBodyTitleAndSeparateEditDate() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val folder = Category(newId(), "Dates ${newId()}")
+        val older = newId()
+        val newer = newId()
+        val singleLine = newId()
+        val olderTitle = "正文首行"
+        val newerTitle = "最新创建"
+        val singleLineBody = ('一'..'俿').joinToString("")
+        val created = java.util.GregorianCalendar(2025, 0, 2, 12, 0).timeInMillis
+        val edited = java.util.GregorianCalendar(2025, 0, 8, 13, 5).timeInMillis
+        NoteStore(context).use { store ->
+            try {
+                store.saveCategory(folder)
+                store.saveNote(Note(older, older, body = "\n正文首行\n下一行", category = folder.id,
+                    created = created, updated = edited), emptyList(), emptyList())
+                store.saveNote(Note(newer, newer, newerTitle, category = folder.id,
+                    created = created + 86_400_000), emptyList(), emptyList())
+                store.saveNote(Note(singleLine, singleLine, body = singleLineBody, category = folder.id,
+                    created = created - 86_400_000), emptyList(), emptyList())
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    await(scenario) { it.text(folder.name)?.performClick() == true }
+                    await(scenario) { root ->
+                        val list = root.views().filterIsInstance<RecyclerView>().single()
+                        val titleOnly = root.text(newerTitle) ?: return@await false
+                        if (root.text(olderTitle) == null) return@await false
+                        val bodyOnlyCard = list.findViewHolderForAdapterPosition(2)?.itemView ?: return@await false
+                        val bodyOnlyTexts = bodyOnlyCard.views().filterIsInstance<TextView>().take(2).toList()
+                        val heading = bodyOnlyTexts[0].text.toString()
+                        if (heading.isEmpty() || heading == singleLineBody) return@await false
+                        assertEquals(listOf(newerTitle, olderTitle, heading), list.cardTitles())
+                        assertTrue(root.text("下一行") != null)
+                        val titleOnlySummary = list.findContainingItemView(titleOnly)!!.views()
+                            .filterIsInstance<TextView>().elementAt(1)
+                        assertEquals("无附加内容", titleOnlySummary.text.toString())
+                        assertTrue(bodyOnlyTexts[1].isShown)
+                        assertTrue(singleLineBody.startsWith(heading))
+                        assertEquals(singleLineBody.drop(heading.length).take(240), bodyOnlyTexts[1].text.toString())
+                        root.tapListItem(olderTitle)
+                    }
+                    await(scenario) { root ->
+                        val field = root.field("写下你的笔记") ?: return@await false
+                        assertTrue(root.text("2025年1月2日  |  7字") != null)
+                        assertTrue(root.text("最后编辑于 2025年1月8日 13:05") != null)
+                        assertTrue(root.control("保存") == null)
+                        val original = field.text.toString()
+                        field.append(" 字")
+                        assertTrue(root.control("保存") != null)
+                        field.setText(original)
+                        assertTrue(root.control("保存") == null)
+                        field.append(" 字")
+                        assertTrue(root.text("2025年1月2日  |  8字") != null)
+                        root.control("保存")?.performClick() == true
+                    }
+                    await(scenario) { it.text(olderTitle) != null }
+                }
+                val saved = store.notes(older).single()
+                assertEquals(created, saved.created)
+                assertTrue(saved.updated > edited)
+            } finally {
+                store.deleteNotes(setOf(older, newer, singleLine))
+                store.deleteCategory(folder.id)
             }
         }
     }
@@ -189,7 +455,7 @@ class NoteEditorTest {
                         title.setText(newTitle)
                         root.control("保存")?.performClick() == true
                     }
-                    await(scenario) { it.text(newTitle) != null }
+                    await(scenario) { it.control("新建笔记") != null && it.text(newTitle) != null }
                 }
                 assertEquals(folder.id, store.notes().single { it.title == newTitle }.category)
             } finally {
@@ -268,9 +534,9 @@ class NoteEditorTest {
             try {
                 store.saveCategory(source)
                 store.saveCategory(target)
-                store.saveNote(Note(older, older, olderTitle, category = source.id, updated = 100L), emptyList(), emptyList())
-                store.saveNote(Note(newer, newer, newerTitle, category = source.id, updated = 200L), emptyList(), emptyList())
-                store.saveNote(Note(other, other, otherTitle, category = source.id, updated = 300L), emptyList(), emptyList())
+                store.saveNote(Note(older, older, olderTitle, category = source.id, created = 100L), emptyList(), emptyList())
+                store.saveNote(Note(newer, newer, newerTitle, category = source.id, created = 200L), emptyList(), emptyList())
+                store.saveNote(Note(other, other, otherTitle, category = source.id, created = 300L), emptyList(), emptyList())
                 ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                     var originalList: View? = null
                     var moved = false

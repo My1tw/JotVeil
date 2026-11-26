@@ -1,9 +1,9 @@
 <resources>
-    <color name="note_canvas">#090909</color>
-    <color name="note_surface">#242424</color>
-    <color name="note_ink">#F1F1F1</color>
-    <color name="note_muted">#B0B0B0</color>
-    <color name="note_line">#464646</color>
-    <color name="note_selection">#303030</color>
+    <color name="note_canvas">#030303</color>
+    <color name="note_surface">#282828</color>
+    <color name="note_ink">#FAFAFA</color>
+    <color name="note_muted">#BFBFBF</color>
+    <color name="note_line">#525252</color>
+    <color name="note_selection">#383838</color>
     <color name="note_action">#FFBE24</color>
 </resources>

@@ -7,12 +7,12 @@
     <color name="teal_700">#FF018786</color>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
-    <color name="note_canvas">#F5F5F5</color>
+    <color name="note_canvas">#F1F1F1</color>
     <color name="note_surface">#FFFFFF</color>
-    <color name="note_ink">#171717</color>
-    <color name="note_muted">#626262</color>
-    <color name="note_line">#DEDEDE</color>
-    <color name="note_selection">#E5E5E5</color>
+    <color name="note_ink">#101010</color>
+    <color name="note_muted">#555555</color>
+    <color name="note_line">#D2D2D2</color>
+    <color name="note_selection">#DEDEDE</color>
     <color name="note_accent">#FFBE24</color>
     <color name="note_accent_ink">#211600</color>
     <color name="note_action">#755000</color>

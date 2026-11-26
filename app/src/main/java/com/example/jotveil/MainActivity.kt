@@ -10,8 +10,11 @@ import android.net.Uri
 import android.os.Bundle
 import android.text.InputFilter
 import android.text.InputType
+import android.text.SpannableString
 import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
 import android.util.LruCache
 import android.view.Gravity
 import android.view.GestureDetector
@@ -27,6 +30,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.PopupWindow
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
@@ -41,6 +45,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.doOnPreDraw
 import androidx.core.widget.NestedScrollView
+import androidx.core.widget.doAfterTextChanged
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.recyclerview.widget.DefaultItemAnimator
@@ -57,7 +62,9 @@ import com.google.android.material.floatingactionbutton.FloatingActionButton
 import java.io.File
 import java.nio.ByteBuffer
 import java.text.DateFormat
+import java.text.SimpleDateFormat
 import java.util.Date
+import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 
@@ -72,10 +79,17 @@ class MainActivity : AppCompatActivity() {
     private var folderBar: HorizontalScrollView? = null
     private val selectedNotes = mutableSetOf<String>()
     private var notesHome: NotesHome? = null
+    private var searching = false
+    private var searchEditorJump: (() -> Unit)? = null
+    private val interfacePreferences by lazy { getSharedPreferences("interface", MODE_PRIVATE) }
+    private var sortByModified = false
     private var managingFolders = false
     private val selectedFolders = mutableSetOf<String>()
     private var folderList: ScrollView? = null
     private val thumbnails = LruCache<Pair<String, Attachment>, Bitmap>(48)
+    private val editorPreviews = object : LruCache<EditorImage, Bitmap>(24 * 1024) {
+        override fun sizeOf(key: EditorImage, value: Bitmap) = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
     private lateinit var editorState: EditorState
     private var draft: Draft?
         get() = editorState.draft
@@ -89,6 +103,7 @@ class MainActivity : AppCompatActivity() {
 
     internal class EditorState : ViewModel() {
         var draft: Draft? = null
+        var searchQuery = ""
         var exportPassword: CharArray? = null
 
         override fun onCleared() {
@@ -100,11 +115,12 @@ class MainActivity : AppCompatActivity() {
         var title = original.title
         private val originalBody = EditorBody.fromNote(original)
         var body = originalBody
-        var selectionStart = original.body.length + original.images.size
+        var selectionStart = -1
         var selectionEnd = selectionStart
         var pendingPhotos = emptyList<Uri>()
 
-        fun changed() = title != original.title || body != originalBody
+        fun changed(title: String = this.title, body: EditorBody = this.body) =
+            title != original.title || body != originalBody
     }
 
     private val photoPicker = registerForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(MAX_IMAGES)) { uris ->
@@ -131,6 +147,8 @@ class MainActivity : AppCompatActivity() {
         enableEdgeToEdge()
         store = NoteStore(applicationContext)
         editorState = ViewModelProvider(this)[EditorState::class.java]
+        searching = savedInstanceState?.getBoolean("searching") ?: false
+        sortByModified = interfacePreferences.getBoolean("sortByModified", false)
         filter = savedInstanceState?.getString("filter")
         folderScroll = savedInstanceState?.getInt("folderScroll") ?: 0
         managingFolders = savedInstanceState?.getBoolean("managingFolders") ?: false
@@ -159,6 +177,7 @@ class MainActivity : AppCompatActivity() {
                 if (busy) return
                 when {
                     draft != null -> leaveEditor()
+                    searching -> closeSearch()
                     managingFolders -> leaveFolderManagement()
                     selectedNotes.isNotEmpty() -> clearNoteSelection()
                     else -> finish()
@@ -171,6 +190,7 @@ class MainActivity : AppCompatActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         captureDraft()
         outState.putString("filter", filter)
+        outState.putBoolean("searching", searching)
         outState.putInt("folderScroll", folderBar?.scrollX ?: folderScroll)
         outState.putBoolean("managingFolders", managingFolders)
         outState.putStringArrayList("selectedFolders", ArrayList(selectedFolders))
@@ -180,7 +200,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         captureDraft()
-        worker.execute { store.close() }
+        worker.execute { imageWorker.execute { store.close() } }
         super.onDestroy()
     }
 
@@ -190,6 +210,7 @@ class MainActivity : AppCompatActivity() {
             categories = groups
             when {
                 draft != null -> showEditor()
+                searching -> showSearch()
                 managingFolders -> showFolderManagement()
                 else -> showHome()
             }
@@ -197,6 +218,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showHome() {
+        searchEditorJump = null
         folderList = null
         folderScroll = folderBar?.scrollX ?: folderScroll
         titleField = null
@@ -210,13 +232,155 @@ class MainActivity : AppCompatActivity() {
     private fun homeHeader(): LinearLayout {
         val header = row()
         header.setPadding(dp(4), dp(4), 0, dp(8))
-        header.addView(label("JotVeil", 34, true), LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(label("JotVeil", 31, true), LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(iconButton(R.drawable.ic_note_search, "搜索") {
+            searching = true
+            showSearch(focusInput = true)
+        })
         header.addView(iconButton(R.drawable.ic_note_folder, "管理文件夹") {
             managingFolders = true
             showFolderManagement()
         })
-        header.addView(iconButton(R.drawable.ic_note_backup, "备份与迁移") { showBackup() })
+        val more = iconButton(R.drawable.ic_note_more, "更多") {}
+        more.setOnClickListener { showHomeMenu(more) }
+        header.addView(more)
         return header
+    }
+
+    private fun showHomeMenu(anchor: View) {
+        val content = column().apply { setPadding(dp(6), dp(6), dp(6), dp(6)) }
+        val popup = PopupWindow(content, dp(220), -2, true).apply {
+            setBackgroundDrawable(rounded(R.color.note_surface, 18, outline = true))
+            elevation = dp(10).toFloat()
+            isOutsideTouchable = true
+        }
+        fun menuItem(name: String, checked: Boolean? = null, action: () -> Unit) {
+            content.addView(row().apply {
+                minimumHeight = dp(44)
+                setPadding(dp(12), dp(4), dp(10), dp(4))
+                background = touchBackground(
+                    if (checked == true) R.color.note_selection else R.color.note_surface, 12
+                )
+                contentDescription = name
+                if (checked != null) ViewCompat.setStateDescription(this, if (checked) "已选中" else "未选中")
+                addView(label(name, 15, checked == true), LinearLayout.LayoutParams(0, -2, 1f))
+                if (checked == true) addView(ImageView(context).apply {
+                    setImageResource(R.drawable.ic_note_save)
+                    imageTintList = ColorStateList.valueOf(getColor(R.color.note_action))
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                }, LinearLayout.LayoutParams(dp(18), dp(18)))
+                setOnClickListener {
+                    popup.dismiss()
+                    action()
+                }
+            }, LinearLayout.LayoutParams(-1, -2))
+        }
+        menuItem("设置") { message("设置暂未开放") }
+        menuItem("备份与恢复") { showBackup() }
+        content.addView(View(this).apply { setBackgroundColor(getColor(R.color.note_line)) },
+            LinearLayout.LayoutParams(-1, dp(1)).apply {
+                setMargins(dp(10), dp(5), dp(10), dp(5))
+            })
+        menuItem("按创建时间排序", !sortByModified) { selectSortOrder(false) }
+        menuItem("按修改时间排序", sortByModified) { selectSortOrder(true) }
+        popup.showAsDropDown(anchor, 0, dp(4), Gravity.END)
+    }
+
+    private fun selectSortOrder(byModified: Boolean) {
+        if (sortByModified == byModified) return
+        sortByModified = byModified
+        interfacePreferences.edit().putBoolean("sortByModified", byModified).apply()
+        notesHome?.updateNotes()
+    }
+
+    private fun noteSortOrder(): Comparator<Note> =
+        compareByDescending<Note> { it.pinnedAt != 0L }
+            .thenByDescending { if (sortByModified) it.updated else it.created }
+            .thenByDescending { it.created }
+            .thenBy { it.id }
+
+    private fun showSearch(focusInput: Boolean = false) {
+        searchEditorJump = null
+        folderScroll = folderBar?.scrollX ?: folderScroll
+        folderBar = null
+        notesHome = null
+        titleField = null
+        bodyField = null
+        selectedNotes.clear()
+        root.removeAllViews()
+
+        val field = input("搜索标题或正文", MAX_BODY, editorState.searchQuery).apply {
+            styleEditorField(16)
+            imeOptions = (imeOptions and android.view.inputmethod.EditorInfo.IME_MASK_ACTION.inv()) or
+                android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+        }
+        val searchBox = row().apply {
+            background = rounded(R.color.note_surface, 20, outline = true)
+            minimumHeight = dp(48)
+            setPadding(dp(13), 0, dp(13), 0)
+            addView(ImageView(context).apply {
+                setImageResource(R.drawable.ic_note_search)
+                imageTintList = ColorStateList.valueOf(getColor(R.color.note_muted))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(9) })
+            addView(field, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        root.addView(row().apply {
+            addView(iconButton(R.drawable.ic_note_back, "退出搜索") { closeSearch() })
+            addView(searchBox, LinearLayout.LayoutParams(0, -2, 1f))
+        }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12) })
+
+        val adapter = NoteAdapter(allowSelection = false)
+        val empty = label("", 16).apply { setTextColor(getColor(R.color.note_muted)) }
+        root.addView(FrameLayout(this).apply {
+            addView(RecyclerView(context).apply {
+                layoutManager = LinearLayoutManager(context)
+                this.adapter = adapter
+                itemAnimator = null
+            }, FrameLayout.LayoutParams(-1, -1))
+            addView(empty, FrameLayout.LayoutParams(-2, -2, Gravity.CENTER))
+        }, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        fun updateResults(value: String) {
+            editorState.searchQuery = value
+            val query = value.trim()
+            val order = noteSortOrder()
+            val matches = if (query.isEmpty()) emptyList() else notes.mapNotNull { note ->
+                val relevance = when {
+                    note.title.equals(query, ignoreCase = true) -> 3
+                    note.title.contains(query, ignoreCase = true) -> 2
+                    note.body.contains(query, ignoreCase = true) -> 1
+                    else -> return@mapNotNull null
+                }
+                note to relevance
+            }.sortedWith(compareByDescending<Pair<Note, Int>> { it.second }
+                .thenComparator { a, b -> order.compare(a.first, b.first) })
+                .map { it.first }
+            empty.text = if (query.isEmpty()) "输入文字搜索笔记" else "没有找到匹配的笔记"
+            empty.visibility = if (matches.isEmpty()) View.VISIBLE else View.GONE
+            adapter.submitList(matches.map { NoteRow(it, query) })
+        }
+        updateResults(field.text.toString())
+        field.doAfterTextChanged { updateResults(it?.toString().orEmpty()) }
+        field.setOnEditorActionListener { _, _, _ ->
+            getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(field.windowToken, 0)
+            true
+        }
+        if (focusInput) {
+            field.requestFocus()
+            field.setSelection(field.length())
+            field.post { getSystemService(InputMethodManager::class.java).showSoftInput(field, InputMethodManager.SHOW_IMPLICIT) }
+        } else {
+            root.isFocusableInTouchMode = true
+            root.requestFocus()
+        }
+    }
+
+    private fun closeSearch() {
+        getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(root.windowToken, 0)
+        searching = false
+        editorState.searchQuery = ""
+        showHome()
     }
 
     private fun showFolderTabs() {
@@ -233,7 +397,7 @@ class MainActivity : AppCompatActivity() {
                 setPadding(dp(12), 0, dp(12), 0)
                 setTextColor(getColor(if (selected) R.color.note_ink else R.color.note_muted))
                 background = touchBackground(
-                    if (selected) R.color.note_selection else R.color.note_surface, 20, !selected
+                    if (selected) R.color.note_selection else R.color.note_surface, 9, !selected
                 )
                 isSelected = selected
                 setOnClickListener {
@@ -257,7 +421,7 @@ class MainActivity : AppCompatActivity() {
 
     private inner class NotesHome {
         private val header = homeHeader()
-        private val count = label("", 27, true)
+        private val count = label("", 22, true)
         private val selectionHeader = row().apply {
             setPadding(dp(4), dp(4), 0, dp(8))
             addView(iconButton(R.drawable.ic_note_back, "退出笔记多选") { clearNoteSelection() })
@@ -328,6 +492,7 @@ class MainActivity : AppCompatActivity() {
 
         fun updateNotes() {
             val visible = notes.filter { filter == null || it.category.orEmpty() == filter }
+                .sortedWith(noteSortOrder())
             if (selectedNotes.isNotEmpty()) {
                 selectedNotes.retainAll(visible.map { it.id }.toSet())
             }
@@ -337,7 +502,7 @@ class MainActivity : AppCompatActivity() {
                 empty.visibility = View.GONE
             }
             val hadNotes = noteAdapter.currentList.isNotEmpty()
-            noteAdapter.submitList(visible) {
+            noteAdapter.submitList(visible.map { NoteRow(it) }) {
                 if (visible.isEmpty()) {
                     if (hadNotes) {
                         list.doOnPreDraw {
@@ -398,7 +563,7 @@ class MainActivity : AppCompatActivity() {
             message("请先创建一个文件夹")
             return
         }
-        val dialog = BottomSheetDialog(this, R.style.ThemeOverlay_JotVeil_MoveSheet)
+        val dialog = BottomSheetDialog(this, R.style.ThemeOverlay_JotVeil_NoteSheet)
         val content = column().apply {
             setPadding(dp(18), dp(10), dp(18), dp(12))
             ViewCompat.setAccessibilityPaneTitle(this, "移动到文件夹")
@@ -412,7 +577,7 @@ class MainActivity : AppCompatActivity() {
         content.addView(row().apply {
             addView(column().apply {
                 setPadding(dp(4), 0, 0, 0)
-                addView(label("移动到文件夹", 24, true).apply {
+                addView(label("移动到文件夹", 21, true).apply {
                     ViewCompat.setAccessibilityHeading(this, true)
                 })
                 addView(label("已选 ${ids.size} 条笔记", 14).apply {
@@ -425,7 +590,8 @@ class MainActivity : AppCompatActivity() {
         content.addView(NestedScrollView(this).apply {
             addView(column().apply {
                 destinations.forEach { (id, name) ->
-                    addView(moveDestination(name, id == null) {
+                    val icon = if (id == null) R.drawable.ic_note_inbox else R.drawable.ic_note_folder
+                    addView(sheetOption(name, icon, description = "移动到$name") {
                         dialog.dismiss()
                         applyNoteAction("移动笔记失败") { store.moveNotes(ids, id) }
                     }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(7) })
@@ -439,27 +605,32 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun moveDestination(name: String, uncategorized: Boolean, action: () -> Unit) = row().apply {
+    private fun sheetOption(
+        name: String, icon: Int, detail: String? = null, description: String = name, action: () -> Unit
+    ) = row().apply {
         background = touchBackground(R.color.note_surface, 15)
         minimumHeight = dp(56)
         setPadding(dp(10), dp(8), dp(14), dp(8))
         addView(ImageView(context).apply {
             background = rounded(R.color.note_selection, 10)
             scaleType = ImageView.ScaleType.CENTER
-            setImageResource(if (uncategorized) R.drawable.ic_note_inbox else R.drawable.ic_note_folder)
+            setImageResource(icon)
             imageTintList = ColorStateList.valueOf(getColor(R.color.note_action))
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LinearLayout.LayoutParams(dp(38), dp(38)).apply { marginEnd = dp(12) })
-        addView(label(name, 16, true).apply {
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
+        addView(column().apply {
+            addView(label(name, 16, true).apply {
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            if (detail != null) addView(label(detail, 13).apply { setTextColor(getColor(R.color.note_muted)) })
         }, LinearLayout.LayoutParams(0, -2, 1f))
         addView(ImageView(context).apply {
             setImageResource(R.drawable.ic_note_next)
             imageTintList = ColorStateList.valueOf(getColor(R.color.note_muted))
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }, LinearLayout.LayoutParams(dp(19), dp(19)).apply { marginStart = dp(8) })
-        contentDescription = "移动到$name"
+        contentDescription = if (detail == null) description else "$description，$detail"
         setOnClickListener { action() }
     }
 
@@ -501,10 +672,12 @@ class MainActivity : AppCompatActivity() {
         }
 
     private class NoteHolder(val card: NoteCard) : RecyclerView.ViewHolder(card)
+    private data class NoteRow(val note: Note, val query: String? = null)
 
-    private inner class NoteAdapter : ListAdapter<Note, NoteHolder>(object : DiffUtil.ItemCallback<Note>() {
-        override fun areItemsTheSame(oldItem: Note, newItem: Note) = oldItem.id == newItem.id
-        override fun areContentsTheSame(oldItem: Note, newItem: Note) = oldItem == newItem
+    private inner class NoteAdapter(private val allowSelection: Boolean = true) :
+        ListAdapter<NoteRow, NoteHolder>(object : DiffUtil.ItemCallback<NoteRow>() {
+        override fun areItemsTheSame(oldItem: NoteRow, newItem: NoteRow) = oldItem.note.id == newItem.note.id
+        override fun areContentsTheSame(oldItem: NoteRow, newItem: NoteRow) = oldItem == newItem
     }) {
         private val dateFormat = DateFormat.getDateInstance(DateFormat.MEDIUM)
 
@@ -514,13 +687,17 @@ class MainActivity : AppCompatActivity() {
             card.setOnClickListener {
                 val index = holder.bindingAdapterPosition
                 if (busy || index == RecyclerView.NO_POSITION) return@setOnClickListener
-                val note = getItem(index)
-                if (selectedNotes.isEmpty()) edit(note) else toggleNoteSelection(note.id)
+                val note = getItem(index).note
+                if (!allowSelection || selectedNotes.isEmpty()) {
+                    if (!allowSelection) getSystemService(InputMethodManager::class.java)
+                        .hideSoftInputFromWindow(card.windowToken, 0)
+                    edit(note)
+                } else toggleNoteSelection(note.id)
             }
-            card.setOnLongClickListener {
+            if (allowSelection) card.setOnLongClickListener {
                 val index = holder.bindingAdapterPosition
                 if (busy || index == RecyclerView.NO_POSITION) false else {
-                    toggleNoteSelection(getItem(index).id)
+                    toggleNoteSelection(getItem(index).note.id)
                     true
                 }
             }
@@ -528,8 +705,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         override fun onBindViewHolder(holder: NoteHolder, position: Int) {
-            val note = getItem(position)
-            holder.card.bind(note, dateFormat.format(Date(note.updated)))
+            val row = getItem(position)
+            holder.card.bind(row, dateFormat.format(Date(row.note.created)))
+        }
+
+        override fun onViewRecycled(holder: NoteHolder) {
+            holder.card.cancelThumbnail()
+            super.onViewRecycled(holder)
         }
     }
 
@@ -551,6 +733,7 @@ class MainActivity : AppCompatActivity() {
         }
         private val fill = panel()
         private var noteId: String? = null
+        private var previewNote: NoteRow? = null
         private var imageKey: Pair<String, Attachment>? = null
         private var imageJob: Future<*>? = null
 
@@ -576,6 +759,11 @@ class MainActivity : AppCompatActivity() {
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }, LinearLayout.LayoutParams(dp(58), dp(58)).apply { marginStart = dp(12) })
             addView(check, LinearLayout.LayoutParams(dp(32), -2).apply { marginStart = dp(6) })
+            title.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
+                if (right - left != oldRight - oldLeft) {
+                    title.post { previewNote?.let(::bindPreview) }
+                }
+            }
         }
 
         fun bindSelection() {
@@ -587,12 +775,82 @@ class MainActivity : AppCompatActivity() {
             ViewCompat.setStateDescription(this, if (!selecting) null else if (selected) "已选中" else "未选中")
         }
 
-        fun bind(note: Note, date: String) {
+        private fun bindPreview(row: NoteRow) {
+            val (note, query) = row
+            val lines = note.body.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.iterator()
+            val firstLine = if (lines.hasNext()) lines.next() else ""
+            var preview = firstLine
+            val heading = if (note.title.isBlank() && firstLine.isNotEmpty()) {
+                val width = title.width - title.totalPaddingLeft - title.totalPaddingRight
+                val count = if (width > 0) title.paint.breakText(firstLine, true, width.toFloat(), null)
+                    else firstLine.length
+                val boundary = if (count < firstLine.length) {
+                    val characters = android.icu.text.BreakIterator.getCharacterInstance()
+                    characters.setText(firstLine)
+                    characters.preceding(count + 1).takeIf { it > 0 } ?: characters.following(0)
+                } else {
+                    count
+                }
+                preview = firstLine.substring(boundary).trimStart()
+                if (preview.isEmpty() && lines.hasNext()) preview = lines.next()
+                firstLine.substring(0, boundary).trimEnd()
+            } else {
+                note.title.ifBlank { "图片笔记" }
+            }
+            val matchPreview = query?.let { keyword ->
+                matchingLine(note.body, keyword) ?: run {
+                    val width = title.width - title.totalPaddingLeft - title.totalPaddingRight
+                    val hit = heading.indexOf(keyword, ignoreCase = true)
+                    if (width > 0 && hit >= 0 &&
+                        hit + keyword.length > title.paint.breakText(heading, true, width.toFloat(), null)
+                    ) matchingLine(heading, keyword) else null
+                }
+            }
+            val subtitle = (matchPreview ?: preview.take(240)).ifEmpty {
+                if (note.images.isEmpty()) "无附加内容" else "${note.images.size} 张图片"
+            }
+            if (query != null) {
+                title.text = highlightMatches(heading, query)
+                summary.text = highlightMatches(subtitle, query)
+            } else {
+                if (title.text.toString() != heading) title.text = heading
+                if (summary.text.toString() != subtitle) summary.text = subtitle
+            }
+        }
+
+        private fun matchingLine(body: String, query: String): String? {
+            val line = body.lineSequence().firstOrNull { it.contains(query, ignoreCase = true) }?.trim()
+                ?: return null
+            val hit = line.indexOf(query, ignoreCase = true)
+            val width = summary.width - summary.totalPaddingLeft - summary.totalPaddingRight
+            val prefixWidth = if (width > 0) width * 0.2f else dp(35).toFloat()
+            val before = summary.paint.breakText(line, 0, hit, false, prefixWidth, null)
+            var start = hit - before
+            if (start in 1 until line.length && line[start].isLowSurrogate()) start++
+            val end = (hit + query.length + 120).coerceAtMost(line.length)
+            return (if (start > 0) "…" else "") + line.substring(start, end)
+        }
+
+        private fun highlightMatches(text: String, query: String): CharSequence {
+            if (query.isEmpty()) return text
+            var start = text.indexOf(query, ignoreCase = true)
+            if (start < 0) return text
+            return SpannableString(text).apply {
+                while (start >= 0) {
+                    val end = start + query.length
+                    setSpan(BackgroundColorSpan(getColor(R.color.note_accent)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    setSpan(ForegroundColorSpan(getColor(R.color.note_accent_ink)), start, end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    start = text.indexOf(query, end, ignoreCase = true)
+                }
+            }
+        }
+
+        fun bind(row: NoteRow, date: String) {
+            val note = row.note
             noteId = note.id
+            previewNote = row
             bindSelection()
-            title.text = note.title.ifBlank { "无标题" }
-            summary.text = note.body.lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(240)
-            summary.visibility = if (summary.text.isNullOrEmpty()) View.GONE else View.VISIBLE
+            bindPreview(row)
             timestamp.text = date
             pin.visibility = if (note.pinnedAt == 0L) View.GONE else View.VISIBLE
             val image = note.images.firstOrNull()
@@ -611,7 +869,8 @@ class MainActivity : AppCompatActivity() {
             thumbnail.setImageResource(R.drawable.ic_note_photo)
             thumbnail.imageTintList = ColorStateList.valueOf(getColor(R.color.note_muted))
             val size = dp(96).coerceAtMost(384)
-            imageJob = worker.submit {
+            imageJob = imageWorker.submit {
+                if (isDestroyed) return@submit
                 val bitmap = runCatching {
                     decode(ImageDecoder.createSource(ByteBuffer.wrap(store.image(key.first, key.second))), size)
                 }.getOrNull() ?: return@submit
@@ -622,6 +881,11 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }
+        }
+
+        fun cancelThumbnail() {
+            imageKey = null
+            imageJob?.cancel(false)
         }
 
         private fun showBitmap(bitmap: Bitmap) {
@@ -638,6 +902,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showEditor() {
         val current = draft ?: return
+        searchEditorJump = null
+        val existing = notes.any { it.id == current.original.id }
         notesHome = null
         folderScroll = folderBar?.scrollX ?: folderScroll
         folderBar = null
@@ -645,7 +911,7 @@ class MainActivity : AppCompatActivity() {
         val header = row()
         header.addView(iconButton(R.drawable.ic_note_back, "返回") { leaveEditor() })
         header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
-        if (notes.any { it.id == current.original.id }) {
+        if (existing) {
             val more = iconButton(R.drawable.ic_note_more, "更多操作") {}
             more.setOnClickListener {
                 PopupMenu(this, more).apply {
@@ -662,7 +928,8 @@ class MainActivity : AppCompatActivity() {
             }
             header.addView(more)
         }
-        header.addView(iconButton(R.drawable.ic_note_save, "保存", highlighted = true) { saveDraft() })
+        val save = iconButton(R.drawable.ic_note_save, "保存", highlighted = true) { saveDraft() }
+        header.addView(save)
         root.addView(header)
 
         val content = column().apply {
@@ -674,14 +941,47 @@ class MainActivity : AppCompatActivity() {
             topMargin = dp(8)
             bottomMargin = dp(8)
         })
-        titleField = input("标题", MAX_TITLE, current.title).apply {
-            styleEditorField(27)
+        val title = input("标题", MAX_TITLE, current.title).apply {
+            styleEditorField(24)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
         }.also { content.addView(it) }
-        val body = input("写下你的笔记", MAX_BODY + MAX_IMAGES, "", multiline = true)
+        titleField = title
+        val body = input("写下你的笔记", MAX_BODY + 3 * MAX_IMAGES, "", multiline = true, field = NoteBodyField(this))
         bodyField = body
         configureEditorBody(body, current)
-        content.addView(body)
+        val created = SimpleDateFormat("yyyy年M月d日", Locale.SIMPLIFIED_CHINESE)
+            .format(Date(current.original.created))
+        val details = label("", 13).apply {
+            setTextColor(getColor(R.color.note_muted))
+            setPadding(0, 0, 0, dp(6))
+        }
+        fun updateDetails(text: CharSequence) {
+            details.text = "$created  |  ${editorCharacterCount(text)}字"
+        }
+        fun updateSave() {
+            save.visibility = if (!existing || current.changed(title.text.toString(), EditorBody.fromEditor(body.text))) {
+                View.VISIBLE
+            } else View.GONE
+        }
+        updateDetails(body.text)
+        updateSave()
+        title.doAfterTextChanged { updateSave() }
+        body.doAfterTextChanged {
+            updateDetails(it ?: "")
+            updateSave()
+        }
+        content.addView(details)
+        content.addView(body, LinearLayout.LayoutParams(-1, -2).apply {
+            marginStart = -dp(12)
+            marginEnd = -dp(12)
+        })
+        content.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
+        val lastEdited = SimpleDateFormat("yyyy年M月d日 HH:mm", Locale.SIMPLIFIED_CHINESE)
+            .format(Date(current.original.updated))
+        content.addView(label("最后编辑于 $lastEdited", 12).apply {
+            setTextColor(getColor(R.color.note_muted))
+            setPadding(0, dp(12), 0, 0)
+        })
 
         val tools = row().apply {
             background = panel()
@@ -698,6 +998,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(tools)
         root.isFocusableInTouchMode = true
         root.requestFocus()
+        if (searching) revealEditorMatches(scroll, title, body)
         if (current.pendingPhotos.isNotEmpty()) {
             val photos = current.pendingPhotos
             current.pendingPhotos = emptyList()
@@ -705,13 +1006,59 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun revealEditorMatches(scroll: ScrollView, title: EditText, body: EditText) {
+        val query = editorState.searchQuery.trim()
+        if (query.isEmpty()) return
+        val background = getColor(R.color.note_accent)
+        val foreground = getColor(R.color.note_accent_ink)
+        val titleMatch = title.text.highlightInEditor(query, background, foreground)
+        val bodyMatch = body.text.highlightInEditor(query, background, foreground)
+        title.doAfterTextChanged {
+            searchEditorJump = null
+            it?.highlightInEditor(query, background, foreground)
+        }
+        body.doAfterTextChanged {
+            searchEditorJump = null
+            it?.highlightInEditor(query, background, foreground)
+        }
+        scroll.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) searchEditorJump = null
+            false
+        }
+        if (titleMatch != null) {
+            title.setSelection(titleMatch)
+            title.doOnPreDraw { title.bringPointIntoView(titleMatch) }
+        } else if (bodyMatch != null) {
+            body.setSelection(bodyMatch)
+            searchEditorJump = {
+                if (bodyField === body) {
+                    body.layout?.let { lines ->
+                        val top = body.top + body.totalPaddingTop + lines.getLineTop(lines.getLineForOffset(bodyMatch))
+                        scroll.scrollTo(0, (top - dp(12)).coerceAtLeast(0))
+                    }
+                }
+            }
+            scroll.doOnPreDraw { searchEditorJump?.invoke() }
+            if (spansIn(body).isNotEmpty()) imageWorker.execute {
+                runOnUiThread {
+                    if (bodyField === body && !isDestroyed) scroll.doOnPreDraw {
+                        searchEditorJump?.invoke()
+                        searchEditorJump = null
+                    }
+                }
+            }
+        }
+    }
+
     private fun configureEditorBody(field: EditText, draft: Draft) {
         field.styleEditorField(17)
+        field.setPadding(dp(16), field.paddingTop, dp(16), field.paddingBottom)
         field.setLineSpacing(dp(5).toFloat(), 1f)
-        field.setText(draft.body.toSpannable { imageSpan(field, it) }, TextView.BufferType.EDITABLE)
+        field.setText(draft.body.toSpannable { imageSpan(field, it) }.apply { ensureImageLines() },
+            TextView.BufferType.EDITABLE)
         field.setSelection(
-            draft.selectionStart.coerceIn(0, field.length()),
-            draft.selectionEnd.coerceIn(0, field.length())
+            draft.selectionStart.takeIf { it >= 0 }?.coerceAtMost(field.length()) ?: field.length(),
+            draft.selectionEnd.takeIf { it >= 0 }?.coerceAtMost(field.length()) ?: field.length()
         )
         spansIn(field).forEach { loadInlineImage(field, draft.original.id, it) }
         field.addOnLayoutChangeListener { _, left, _, right, _, oldLeft, _, oldRight, _ ->
@@ -729,7 +1076,8 @@ class MainActivity : AppCompatActivity() {
         val gestures = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(event: MotionEvent) = true
 
-            override fun onDoubleTap(event: MotionEvent): Boolean {
+            override fun onDoubleTapEvent(event: MotionEvent): Boolean {
+                if (event.actionMasked != MotionEvent.ACTION_UP) return false
                 val layout = field.layout ?: return false
                 val line = layout.getLineForVertical((event.y + field.scrollY - field.totalPaddingTop).toInt())
                 val start = layout.getLineStart(line)
@@ -741,6 +1089,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
         field.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) searchEditorJump = null
             gestures.onTouchEvent(event)
             false
         }
@@ -766,7 +1115,11 @@ class MainActivity : AppCompatActivity() {
             .toSpannable { imageSpan(field, it).also(newSpans::add) }
         field.text.replace(start, end, insertion)
         field.requestFocus()
-        field.setSelection((start + insertion.length).coerceAtMost(field.length()))
+        val lastEnd = newSpans.maxOfOrNull { field.text.getSpanEnd(it) } ?: -1
+        val caret = if (lastEnd >= 0) {
+            if (lastEnd < field.length() && field.text[lastEnd] == '\n') lastEnd + 1 else lastEnd
+        } else start.coerceAtMost(field.length())
+        field.setSelection(caret)
         captureDraft()
         newSpans.filter { field.text.getSpanStart(it) >= 0 }.forEach {
             loadInlineImage(field, current.original.id, it)
@@ -795,7 +1148,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun previewInlineImage(noteId: String, image: EditorImage) {
-        runWork("无法预览图片") { decode(editorImageSource(noteId, image), 1600) }.then { bitmap ->
+        runWork("无法预览图片") {
+            decodeEditorImage(editorImageSource(noteId, image), Int.MAX_VALUE, 16_000_000)
+        }.then { bitmap ->
             val full = ImageView(this).apply {
                 adjustViewBounds = true
                 setImageBitmap(bitmap)
@@ -807,12 +1162,21 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun loadInlineImage(field: EditText, noteId: String, span: InlineImageSpan) {
-        val size = dp(300).coerceAtMost(720)
-        worker.execute {
+        editorPreviews.get(span.image)?.let { bitmap ->
+            span.bitmap = bitmap
+            redrawInlineImage(field, span)
+            return
+        }
+        val width = if (field.width > 0) editorImageWidth(field)
+            else (resources.displayMetrics.widthPixels - dp(72)).coerceAtLeast(dp(240))
+        imageWorker.execute {
             if (isDestroyed) return@execute
-            val bitmap = runCatching { decode(editorImageSource(noteId, span.image), size) }.getOrNull()
+            val bitmap = runCatching {
+                decodeEditorImage(editorImageSource(noteId, span.image), width, 2_000_000)
+            }.getOrNull()
+            if (bitmap != null) editorPreviews.put(span.image, bitmap)
             runOnUiThread {
-                if (bodyField === field && field.text.getSpanStart(span) >= 0) {
+                if (!isDestroyed && bodyField === field && field.text.getSpanStart(span) >= 0) {
                     span.bitmap = bitmap
                     span.failed = bitmap == null
                     redrawInlineImage(field, span)
@@ -820,6 +1184,21 @@ class MainActivity : AppCompatActivity() {
             }
         }
     }
+
+    private fun decodeEditorImage(source: ImageDecoder.Source, width: Int, maxPixels: Int): Bitmap =
+        ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            val size = info.size
+            val scale = minOf(
+                1.0,
+                width.toDouble() / size.width,
+                kotlin.math.sqrt(maxPixels.toDouble() / (size.width.toLong() * size.height))
+            )
+            if (scale < 1.0) decoder.setTargetSize(
+                (size.width * scale).toInt().coerceAtLeast(1),
+                (size.height * scale).toInt().coerceAtLeast(1)
+            )
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+        }
 
     private fun redrawInlineImage(field: EditText, span: InlineImageSpan) {
         val text = field.text
@@ -858,7 +1237,7 @@ class MainActivity : AppCompatActivity() {
         val note = current.original.copy(
             title = current.title.trim(), body = current.body.text,
             imageOffsets = current.body.images.takeIf { it.isNotEmpty() }?.map { it.offset },
-            updated = System.currentTimeMillis()
+            updated = if (current.changed()) System.currentTimeMillis() else current.original.updated
         )
         if (note.body.length > MAX_BODY) {
             message("正文最多可输入 ${MAX_BODY} 字")
@@ -879,22 +1258,29 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        runWork("保存失败") { store.saveNote(note, inputs) }.then {
+        val sources = current.body.images.map { it.image }
+        runWork("保存失败") { store.saveNote(note, inputs) }.then { attachments ->
+            sources.zip(attachments).forEach { (source, attachment) ->
+                if (source is EditorImage.Picked) {
+                    editorPreviews.remove(source)?.let { editorPreviews.put(EditorImage.Saved(attachment), it) }
+                }
+            }
+            notes = notes.filterNot { it.id == note.id } + note.copy(images = attachments)
             discardDraft()
-            load()
+            if (searching) showSearch() else showHome()
         }
     }
 
     private fun leaveEditor() {
         captureDraft()
-        if (draft?.changed() == true) {
-            confirm("放弃未保存的修改？", "退出后，本次修改会丢失。", "放弃") {
-                discardDraft()
-                showHome()
-            }
-        } else {
+        fun returnToList() {
             discardDraft()
-            showHome()
+            if (searching) showSearch() else showHome()
+        }
+        if (draft?.changed() == true) {
+            confirm("放弃未保存的修改？", "退出后，本次修改会丢失。", "放弃", ::returnToList)
+        } else {
+            returnToList()
         }
     }
 
@@ -917,7 +1303,7 @@ class MainActivity : AppCompatActivity() {
             leaveFolderManagement()
         })
         val heading = if (selecting) "已选 ${selectedFolders.size} 项" else "文件夹"
-        header.addView(label(heading, 27, true), LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(label(heading, 22, true), LinearLayout.LayoutParams(0, -2, 1f))
         if (selecting) {
             header.addView(iconButton(R.drawable.ic_note_delete, "删除所选文件夹", highlighted = true) {
                 deleteSelectedFolders()
@@ -941,7 +1327,8 @@ class MainActivity : AppCompatActivity() {
         val rows = column()
         val scroll = ScrollView(this).apply { addView(rows) }
         folderList = scroll
-        categories.forEach { folder ->
+        categories.forEach { initialFolder ->
+            var folder = initialFolder
             val selected = folder.id in selectedFolders
             val card = row().apply {
                 background = touchBackground(if (selected) R.color.note_selection else R.color.note_surface, 14)
@@ -979,23 +1366,37 @@ class MainActivity : AppCompatActivity() {
                     ))
                 }, LinearLayout.LayoutParams(dp(48), dp(48)))
             } else {
-                val pinned = folder.pinnedAt != 0L
-                val pinAction = if (pinned) "取消置顶" else "置顶"
-                card.addView(iconButton(R.drawable.ic_note_pin, "$pinAction ${folder.name}", highlighted = pinned) {
-                    val timestamp = if (pinned) 0L else System.currentTimeMillis()
-                    runWork("更新置顶状态失败") {
-                        store.saveCategory(folder.copy(pinnedAt = timestamp))
-                    }.then { load() }
-                })
+                fun pinLabel() = (if (folder.pinnedAt == 0L) "置顶 " else "取消置顶 ") + folder.name
+                val pin = iconButton(R.drawable.ic_note_pin, pinLabel(), highlighted = folder.pinnedAt != 0L) {
+                    val timestamp = if (folder.pinnedAt == 0L) System.currentTimeMillis() else 0L
+                    runWork("更新置顶状态失败", showOverlay = false) {
+                        store.updateFolderPin(folder.id, timestamp)
+                    }.then {
+                        folder = folder.copy(pinnedAt = timestamp)
+                        categories = categories.map { if (it.id == folder.id) folder else it }.sortedWith(folderOrder)
+                        if (!scroll.isAttachedToWindow) {
+                            if (managingFolders) showFolderManagement() else if (notesHome != null) showHome()
+                            return@then
+                        }
+                        val button = card.getChildAt(card.childCount - 1) as ImageButton
+                        button.contentDescription = pinLabel()
+                        button.imageTintList = ColorStateList.valueOf(getColor(
+                            if (timestamp == 0L) R.color.note_ink else R.color.note_action
+                        ))
+                        val index = categories.indexOf(folder)
+                        if (rows.indexOfChild(card) != index) {
+                            android.transition.TransitionManager.beginDelayedTransition(rows, android.transition.ChangeBounds().setDuration(180))
+                            rows.removeView(card)
+                            rows.addView(card, index)
+                        }
+                    }
+                }
+                card.addView(pin)
             }
             rows.addView(card, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(7) })
         }
         root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         scroll.post { scroll.scrollTo(0, previousScroll) }
-        if (!selecting) root.addView(label("点击名称可重命名，长按可多选", 13).apply {
-            setTextColor(getColor(R.color.note_muted))
-            setPadding(dp(4), dp(8), dp(4), dp(4))
-        })
     }
 
     private fun toggleFolderSelection(id: String) {
@@ -1046,14 +1447,35 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showBackup() {
-        MaterialAlertDialogBuilder(this).setTitle("备份与迁移")
-            .setItems(arrayOf("导出完整 ZIP", "从 ZIP 导入")) { _, action ->
-                if (action == 0) askPassword(true) {
+        val dialog = BottomSheetDialog(this, R.style.ThemeOverlay_JotVeil_NoteSheet)
+        val content = column().apply {
+            setPadding(dp(18), dp(10), dp(18), dp(16))
+            ViewCompat.setAccessibilityPaneTitle(this, "备份与恢复")
+            addView(View(context).apply { background = rounded(R.color.note_line, 2) },
+                LinearLayout.LayoutParams(dp(32), dp(4)).apply { gravity = Gravity.CENTER_HORIZONTAL })
+            addView(row().apply {
+                addView(label("备份与恢复", 21, true).apply {
+                    setPadding(dp(4), 0, 0, 0)
+                    ViewCompat.setAccessibilityHeading(this, true)
+                }, LinearLayout.LayoutParams(0, -2, 1f))
+                addView(iconButton(R.drawable.ic_note_close, "关闭备份面板") { dialog.dismiss() })
+            }, LinearLayout.LayoutParams(-1, -2).apply { setMargins(0, dp(8), 0, dp(10)) })
+            addView(sheetOption("导出完整 ZIP", R.drawable.ic_note_export, "将笔记和图片保存为加密备份") {
+                dialog.dismiss()
+                askPassword(true) {
                     exportPassword = it
-                    val stamp = java.text.SimpleDateFormat("yyyyMMdd-HHmmss", java.util.Locale.ROOT).format(Date())
+                    val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date())
                     createZip.launch("JotVeil-$stamp.zip")
-                } else openZip.launch(arrayOf("application/zip", "application/octet-stream", "application/x-zip-compressed"))
-            }.setNegativeButton("关闭", null).show()
+                }
+            }, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
+            addView(sheetOption("从 ZIP 导入", R.drawable.ic_note_import, "从备份恢复笔记并合并到本机") {
+                dialog.dismiss()
+                openZip.launch(arrayOf("application/zip", "application/octet-stream", "application/x-zip-compressed"))
+            })
+        }
+        dialog.setContentView(content)
+        dialog.behavior.state = BottomSheetBehavior.STATE_EXPANDED
+        dialog.show()
     }
 
     private fun askPassword(export: Boolean, accept: (CharArray) -> Unit) {
@@ -1061,10 +1483,20 @@ class MainActivity : AppCompatActivity() {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         val confirmation = input("再次输入密码", 256, "").apply { inputType = password.inputType }
-        val content = if (export) dialogContent(
-            label("请设置至少 8 个字符的密码，换机导入时会用到。", 15), password, confirmation
-        ) else dialogContent(password)
-        val dialog = MaterialAlertDialogBuilder(this)
+        val content = column().apply {
+            setPadding(dp(22), dp(8), dp(22), dp(8))
+            if (export) addView(label("请设置至少 8 个字符的密码，换机导入时会用到。", 14).apply {
+                setTextColor(getColor(R.color.note_muted))
+                setPadding(0, 0, 0, dp(4))
+            })
+            (if (export) listOf(password, confirmation) else listOf(password)).forEach { field ->
+                field.styleEditorField(16)
+                field.background = rounded(R.color.note_canvas, 14, outline = true)
+                field.setPadding(dp(14), dp(10), dp(14), dp(10))
+                addView(field, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            }
+        }
+        val dialog = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_JotVeil_BackupDialog)
             .setTitle(if (export) "设置备份密码" else "输入备份密码")
             .setView(content).setNegativeButton("取消", null)
             .setPositiveButton("继续", null).show()
@@ -1180,7 +1612,10 @@ class MainActivity : AppCompatActivity() {
         if (!bold) setTextColor(getColor(R.color.note_muted))
     }
 
-    private fun input(placeholder: String, limit: Int, value: String, multiline: Boolean = false) = EditText(this).apply {
+    private fun input(
+        placeholder: String, limit: Int, value: String,
+        multiline: Boolean = false, field: EditText = EditText(this)
+    ) = field.apply {
         hint = placeholder
         filters = arrayOf(InputFilter.LengthFilter(limit))
         setSingleLine(!multiline)
@@ -1242,5 +1677,6 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val UNCATEGORIZED = ""
         private val worker = Executors.newSingleThreadExecutor()
+        private val imageWorker = Executors.newSingleThreadExecutor()
     }
 }

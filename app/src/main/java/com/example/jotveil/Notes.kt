@@ -37,6 +37,9 @@ internal fun digest(bytes: ByteArray): String =
 
 internal data class Category(val id: String, val name: String, val pinnedAt: Long = 0)
 
+internal val folderOrder = compareByDescending<Category> { it.pinnedAt }
+    .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name }
+
 internal data class Attachment(val id: String, val hash: String)
 
 internal data class Note(

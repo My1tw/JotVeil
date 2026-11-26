@@ -2,7 +2,9 @@ package com.example.jotveil
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.ContentValues
 import android.graphics.Bitmap
+import android.os.SystemClock
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -21,6 +23,56 @@ import java.util.zip.ZipOutputStream
 
 @RunWith(AndroidJUnit4::class)
 class BackupArchiveTest {
+    @Test
+    fun readsLegacyAndNewImageRowsWithoutChangingTheOriginalBytes() {
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            val alias = newId()
+            val directory = File(context.cacheDir, "image-storage-$alias").apply { mkdir() }
+            val bytes = sampleImage()
+            val legacyId = newId()
+            val newNoteId = newId()
+            val legacyImage = Attachment(newId(), digest(bytes))
+            try {
+                NoteStore(isolated(context, directory), alias).use { store ->
+                    store.putNote(Note(legacyId, legacyId, images = listOf(legacyImage)))
+                    val crypto = VaultCrypto.device(true, alias)
+                    val chunkSize = 256 * 1024
+                    val legacyStart = SystemClock.elapsedRealtime()
+                    store.transaction {
+                        for (offset in bytes.indices step chunkSize) {
+                            val part = offset / chunkSize
+                            val chunk = bytes.copyOfRange(offset, minOf(bytes.size, offset + chunkSize))
+                            store.writableDatabase.insertOrThrow("images", null, ContentValues().apply {
+                                put("note", legacyId)
+                                put("image", legacyImage.id)
+                                put("part", part)
+                                put("value", crypto.seal(chunk, "image:$legacyId:${legacyImage.id}:$part"))
+                            })
+                        }
+                    }
+                    val legacyWrite = SystemClock.elapsedRealtime() - legacyStart
+                    val newStart = SystemClock.elapsedRealtime()
+                    val stored = store.saveNote(Note(newNoteId, newNoteId), emptyList(), listOf({ bytes })).single()
+                    val newWrite = SystemClock.elapsedRealtime() - newStart
+                    val legacyReadStart = SystemClock.elapsedRealtime()
+                    assertArrayEquals(bytes, store.image(legacyId, legacyImage))
+                    val legacyRead = SystemClock.elapsedRealtime() - legacyReadStart
+                    val newReadStart = SystemClock.elapsedRealtime()
+                    assertArrayEquals(bytes, store.image(newNoteId, stored))
+                    val newRead = SystemClock.elapsedRealtime() - newReadStart
+                    InstrumentationRegistry.getInstrumentation().sendStatus(2, android.os.Bundle().apply {
+                        putString("imageTiming", "${bytes.size} bytes, write $legacyWrite → $newWrite ms, " +
+                            "read $legacyRead → $newRead ms")
+                    })
+                }
+            } finally {
+                KeyStore.getInstance("AndroidKeyStore").apply { load(null); deleteEntry(alias) }
+                directory.deleteRecursively()
+            }
+        }
+    }
+
     @Test
     fun transfersImagesWithIndependentKeysAndRollsBackTamperedArchive() {
         ActivityScenario.launch(MainActivity::class.java).use { verifyMigration() }

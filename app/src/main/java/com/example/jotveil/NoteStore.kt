@@ -6,6 +6,8 @@ import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.SecureRandom
+import javax.crypto.spec.SecretKeySpec
 
 internal sealed interface NoteImageWrite {
     data class Existing(val attachment: Attachment) : NoteImageWrite
@@ -15,6 +17,10 @@ internal sealed interface NoteImageWrite {
 internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1") : SQLiteOpenHelper(
     context, File(context.noBackupFilesDir, "jotveil.db").absolutePath, null, 2
 ) {
+    init {
+        setWriteAheadLoggingEnabled(true)
+    }
+
     private val vault by lazy {
         VaultCrypto.device(File(context.noBackupFilesDir, "jotveil.db").exists(), keyAlias)
     }
@@ -65,9 +71,16 @@ internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1
                     }
                     add(Category(id, name, pinnedAt))
                 }
-            }.sortedWith(compareByDescending<Category> { it.pinnedAt }
-                .thenBy(String.CASE_INSENSITIVE_ORDER) { it.name })
+            }.sortedWith(folderOrder)
         }
+    }
+
+    fun updateFolderPin(id: String, pinnedAt: Long) {
+        val values = ContentValues().apply {
+            if (pinnedAt == 0L) putNull("pinned")
+            else put("pinned", vault.seal(pinnedAt.toString().toByteArray(), "category-pin:$id"))
+        }
+        check(writableDatabase.update("categories", values, "id = ?", arrayOf(id)) == 1)
     }
 
     fun saveCategory(category: Category) {
@@ -108,7 +121,7 @@ internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1
                     check(note.id == cursor.getString(0))
                     add(note)
                 }
-            }.sortedWith(compareByDescending<Note> { it.pinnedAt }.thenByDescending { it.updated })
+            }.sortedWith(compareByDescending<Note> { it.pinnedAt != 0L }.thenByDescending { it.created })
         }
     }
 
@@ -165,7 +178,11 @@ internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1
         require(images.size <= MAX_IMAGES)
         require(note.imageOffsets == null || note.imageOffsets.size == images.size)
         require(note.category == null || categories().any { it.id == note.category }) { "分类已删除" }
-        putNote(note.copy(images = emptyList(), imageOffsets = null))
+        if (images.any { it is NoteImageWrite.New }) {
+            val exists = writableDatabase.rawQuery("SELECT 1 FROM notes WHERE id = ?", arrayOf(note.id))
+                .use { it.moveToFirst() }
+            if (!exists) putNote(note.copy(images = emptyList(), imageOffsets = null))
+        }
         val keep = images.filterIsInstance<NoteImageWrite.Existing>().mapTo(hashSetOf()) { it.attachment.id }
         note.images.filter { it.id !in keep }.forEach {
             writableDatabase.delete("images", "note = ? AND image = ?", arrayOf(note.id, it.id))
@@ -179,38 +196,62 @@ internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1
                 }
             }
         }
-        if (attachments.isNotEmpty()) putNote(note.copy(images = attachments))
+        putNote(note.copy(images = attachments))
+        attachments
     }
 
     fun putImage(note: String, image: Attachment, bytes: ByteArray) {
         require(bytes.isNotEmpty() && bytes.size <= MAX_IMAGE_BYTES)
+        val key = ByteArray(32).apply { random.nextBytes(this) }
+        val purpose = "image:$note:${image.id}"
+        val imageCrypto = try {
+            insertImagePart(note, image.id, WRAPPED_KEY_PART, vault.seal(key, "$purpose:key"))
+            VaultCrypto(SecretKeySpec(key, "AES"))
+        } finally {
+            key.fill(0)
+        }
         var offset = 0
         var part = 0
         while (offset < bytes.size) {
             val end = minOf(bytes.size, offset + IMAGE_PART_BYTES)
-            val encrypted = vault.seal(bytes.copyOfRange(offset, end), "image:$note:${image.id}:$part")
-            writableDatabase.insertOrThrow("images", null, ContentValues().apply {
-                put("note", note)
-                put("image", image.id)
-                put("part", part)
-                put("value", encrypted)
-            })
+            val encrypted = imageCrypto.seal(bytes.copyOfRange(offset, end), "$purpose:$part")
+            insertImagePart(note, image.id, part, encrypted)
             offset = end
             part++
         }
     }
 
+    private fun insertImagePart(note: String, image: String, part: Int, encrypted: ByteArray) {
+        writableDatabase.insertOrThrow("images", null, ContentValues().apply {
+            put("note", note)
+            put("image", image)
+            put("part", part)
+            put("value", encrypted)
+        })
+    }
+
     fun image(note: String, image: Attachment): ByteArray {
         val crypto = vault
+        val purpose = "image:$note:${image.id}"
         val output = ByteArrayOutputStream()
         readableDatabase.rawQuery(
             "SELECT part, value FROM images WHERE note = ? AND image = ? ORDER BY part",
             arrayOf(note, image.id)
         ).use { cursor ->
             var part = 0
+            var imageCrypto = crypto
             while (cursor.moveToNext()) {
+                if (cursor.getInt(0) == WRAPPED_KEY_PART) {
+                    val key = crypto.open(cursor.getBlob(1), "$purpose:key")
+                    try {
+                        imageCrypto = VaultCrypto(SecretKeySpec(key, "AES"))
+                    } finally {
+                        key.fill(0)
+                    }
+                    continue
+                }
                 check(cursor.getInt(0) == part)
-                val bytes = crypto.open(cursor.getBlob(1), "image:$note:${image.id}:$part")
+                val bytes = imageCrypto.open(cursor.getBlob(1), "$purpose:$part")
                 check(bytes.size <= MAX_IMAGE_BYTES - output.size())
                 output.write(bytes)
                 part++
@@ -221,5 +262,7 @@ internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1
 
     companion object {
         private const val IMAGE_PART_BYTES = 256 * 1024
+        private const val WRAPPED_KEY_PART = -1
+        private val random = SecureRandom()
     }
 }

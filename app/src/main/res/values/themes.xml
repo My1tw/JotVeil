@@ -10,26 +10,35 @@
         <item name="android:windowBackground">@color/note_canvas</item>
     </style>
 
-    <style name="ThemeOverlay.JotVeil.MoveSheet" parent="ThemeOverlay.MaterialComponents.BottomSheetDialog">
-        <item name="bottomSheetStyle">@style/Widget.JotVeil.MoveSheet</item>
+    <style name="ThemeOverlay.JotVeil.NoteSheet" parent="ThemeOverlay.MaterialComponents.BottomSheetDialog">
+        <item name="bottomSheetStyle">@style/Widget.JotVeil.NoteSheet</item>
         <item name="enableEdgeToEdge">true</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
 
-    <style name="Widget.JotVeil.MoveSheet" parent="Widget.MaterialComponents.BottomSheet.Modal">
+    <style name="Widget.JotVeil.NoteSheet" parent="Widget.MaterialComponents.BottomSheet.Modal">
         <item name="backgroundTint">@color/note_canvas</item>
-        <item name="shapeAppearanceOverlay">@style/ShapeAppearanceOverlay.JotVeil.MoveSheet</item>
+        <item name="shapeAppearanceOverlay">@style/ShapeAppearanceOverlay.JotVeil.NoteSheet</item>
         <item name="shouldRemoveExpandedCorners">false</item>
         <item name="paddingBottomSystemWindowInsets">true</item>
         <item name="paddingLeftSystemWindowInsets">true</item>
         <item name="paddingRightSystemWindowInsets">true</item>
     </style>
 
-    <style name="ShapeAppearanceOverlay.JotVeil.MoveSheet" parent="">
+    <style name="ShapeAppearanceOverlay.JotVeil.NoteSheet" parent="">
         <item name="cornerFamily">rounded</item>
         <item name="cornerSizeTopLeft">28dp</item>
         <item name="cornerSizeTopRight">28dp</item>
         <item name="cornerSizeBottomLeft">0dp</item>
         <item name="cornerSizeBottomRight">0dp</item>
+    </style>
+
+    <style name="ThemeOverlay.JotVeil.BackupDialog" parent="ThemeOverlay.MaterialComponents.MaterialAlertDialog">
+        <item name="shapeAppearanceMediumComponent">@style/ShapeAppearance.JotVeil.BackupDialog</item>
+    </style>
+
+    <style name="ShapeAppearance.JotVeil.BackupDialog" parent="">
+        <item name="cornerFamily">rounded</item>
+        <item name="cornerSize">24dp</item>
     </style>
 </resources>
