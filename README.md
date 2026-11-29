@@ -11,9 +11,13 @@
 ![Android 13 及以上](https://img.shields.io/badge/Android-13%2B-343434?style=flat-square)
 ![本机加密 AES-256-GCM](https://img.shields.io/badge/本机加密-AES--256--GCM-F4BE35?style=flat-square)
 
-[换机指南](#换机指南) · [隐私与加密](#隐私与加密) · [从源码构建](#从源码构建)
+[下载正式版 APK](https://github.com/My1tw/JotVeil/releases/latest) · [换机指南](#换机指南) · [隐私与加密](#隐私与加密) · [反馈与建议](#反馈与建议)
 
 </div>
+
+## 安装
+
+在 Android 13 或更高版本的手机上打开最新正式版页面，展开 **Assets**，下载扩展名为 `.apk` 的附件，打开后按系统提示安装。已安装官方正式版的用户可以直接覆盖更新，保留本机笔记。[前往 GitHub Releases 下载](https://github.com/My1tw/JotVeil/releases/latest)
 
 ## 为什么做 JotVeil
 
@@ -86,7 +90,6 @@ JotVeil 把备份和保密放进同一个流程：平时在本机加密存储，
 
 - **留在手机上的笔记**保存在应用私有目录。笔记内容、文件夹名称和图片使用 AES-256-GCM 加密，设备主密钥由 Android Keystore 管理。单独复制数据库文件，通常无法在另一台设备上读出正文。
 - **带走的备份**使用单独的密码保护。每次导出都会生成新的随机盐，通过 PBKDF2-HMAC-SHA256 迭代 60 万次派生密钥，再加密 ZIP 中的内容。请妥善保管备份密码。
-- **阅读时的边界**也很直接：能够在已解锁手机上打开 JotVeil 的人，可以通过应用界面阅读笔记。卸载应用会删除本机数据，重要笔记请先导出并确认可以恢复。
 
 ## 从源码构建
 
@@ -101,3 +104,16 @@ sh gradlew assembleDebug
 ```
 
 生成的 APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。
+
+## 反馈与建议
+
+遇到问题、想到新功能，或者觉得某个操作用起来不顺手，都欢迎来提 Issue。也可以先看看有没有人遇到同样的问题，在已有讨论里补充你的体验。[浏览已有 Issues](https://github.com/My1tw/JotVeil/issues) · [新建 Issue](https://github.com/My1tw/JotVeil/issues/new)
+
+- **报告问题**：请写明手机型号、Android 和 JotVeil 版本，以及操作步骤、预期结果和实际表现。如果涉及私人笔记，用一条示例笔记复现即可。
+- **提出建议**：说说你想完成什么、现在卡在哪一步。例如，换机时希望保留哪种信息，或整理笔记时哪个操作步骤太多。
+
+GitHub Issues 公开可见。请勿上传私人备份、笔记原文或备份密码。
+
+## 许可证
+
+© 2026 My1tw。JotVeil 采用 [MIT 许可证](LICENSE)。
