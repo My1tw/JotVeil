@@ -73,7 +73,7 @@ internal data class Note(
         .toString().toByteArray()
 
     companion object {
-        fun decode(bytes: ByteArray): Note {
+        fun decode(bytes: ByteArray, allowRepeatedImages: Boolean = false): Note {
             val json = JSONObject(bytes.decodeToString(throwOnInvalidSequence = true))
             val images = json.getJSONArray("images").let { array ->
                 require(array.length() <= MAX_IMAGES)
@@ -84,7 +84,7 @@ internal data class Note(
                     })
                 }
             }
-            require(images.distinctBy { it.id }.size == images.size)
+            require(allowRepeatedImages || images.distinctBy { it.id }.size == images.size)
             val body = json.getString("body").also { require(it.length <= MAX_BODY) }
             val offsets = json.optJSONArray("imageOffsets")?.let { array ->
                 require(array.length() == images.size)

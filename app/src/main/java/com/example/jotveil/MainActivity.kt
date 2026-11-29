@@ -82,7 +82,21 @@ class MainActivity : AppCompatActivity() {
     private var searching = false
     private var searchEditorJump: (() -> Unit)? = null
     private val interfacePreferences by lazy { getSharedPreferences("interface", MODE_PRIVATE) }
+    private val automaticSave get() = interfacePreferences.getBoolean("automaticSave", false)
+    private val pendingSave = Runnable { saveAutomatically() }
+    private var leavingEditor = false
+    private var editedLabel: TextView? = null
+
+    override fun onPause() {
+        if (automaticSave && draft != null && !leavingEditor && bodyField != null) {
+            root.removeCallbacks(pendingSave)
+            saveAutomatically()
+        }
+        super.onPause()
+    }
+
     private var sortByModified = false
+    private var settingsOpen = false
     private var managingFolders = false
     private val selectedFolders = mutableSetOf<String>()
     private var folderList: ScrollView? = null
@@ -111,7 +125,15 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    internal class Draft(val original: Note) {
+    internal data class EditStep(val title: String, val body: EditorBody, val inTitle: Boolean, val start: Int, val end: Int)
+
+    internal class Draft(val original: Note, val isNew: Boolean = false) {
+        // These snapshots are accessed only on the serial database worker.
+        var storedNote: Note? = original.takeUnless { isNew }
+        var storedBody = EditorBody.fromNote(original)
+        val undo = ArrayDeque<EditStep>()
+        val redo = ArrayDeque<EditStep>()
+        val sessionImages = original.images.toMutableSet()
         var title = original.title
         private val originalBody = EditorBody.fromNote(original)
         var body = originalBody
@@ -141,6 +163,16 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) askPassword(false) { restore(uri, it) }
     }
 
+    override fun attachBaseContext(base: android.content.Context) {
+        val scale = base.getSharedPreferences("interface", MODE_PRIVATE).getFloat("fontScale", 1f)
+        val context = if (scale == 1f) base else base.createConfigurationContext(
+            android.content.res.Configuration().apply {
+                fontScale = base.resources.configuration.fontScale * scale
+            }
+        )
+        super.attachBaseContext(context)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         delegate.localNightMode = AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
         super.onCreate(savedInstanceState)
@@ -151,6 +183,7 @@ class MainActivity : AppCompatActivity() {
         sortByModified = interfacePreferences.getBoolean("sortByModified", false)
         filter = savedInstanceState?.getString("filter")
         folderScroll = savedInstanceState?.getInt("folderScroll") ?: 0
+        settingsOpen = savedInstanceState?.getBoolean("settingsOpen") ?: false
         managingFolders = savedInstanceState?.getBoolean("managingFolders") ?: false
         selectedFolders.addAll(savedInstanceState?.getStringArrayList("selectedFolders").orEmpty())
         selectedNotes.addAll(savedInstanceState?.getStringArrayList("selectedNotes").orEmpty())
@@ -177,6 +210,7 @@ class MainActivity : AppCompatActivity() {
                 if (busy) return
                 when {
                     draft != null -> leaveEditor()
+                    settingsOpen -> showHome()
                     searching -> closeSearch()
                     managingFolders -> leaveFolderManagement()
                     selectedNotes.isNotEmpty() -> clearNoteSelection()
@@ -192,6 +226,7 @@ class MainActivity : AppCompatActivity() {
         outState.putString("filter", filter)
         outState.putBoolean("searching", searching)
         outState.putInt("folderScroll", folderBar?.scrollX ?: folderScroll)
+        outState.putBoolean("settingsOpen", settingsOpen)
         outState.putBoolean("managingFolders", managingFolders)
         outState.putStringArrayList("selectedFolders", ArrayList(selectedFolders))
         outState.putStringArrayList("selectedNotes", ArrayList(selectedNotes))
@@ -205,11 +240,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun load() {
-        runWork("无法读取本机笔记") { store.categories() to store.notes() }.then { (groups, all) ->
+        runWork("无法读取本机笔记") {
+            if (!imagesReconciled) {
+                store.reconcileImages()
+                imagesReconciled = true
+            }
+            store.categories() to store.notes()
+        }.then { (groups, all) ->
             notes = all
             categories = groups
             when {
                 draft != null -> showEditor()
+                settingsOpen -> showSettings()
                 searching -> showSearch()
                 managingFolders -> showFolderManagement()
                 else -> showHome()
@@ -218,6 +260,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showHome() {
+        settingsOpen = false
         searchEditorJump = null
         folderList = null
         folderScroll = folderBar?.scrollX ?: folderScroll
@@ -275,7 +318,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }, LinearLayout.LayoutParams(-1, -2))
         }
-        menuItem("设置") { message("设置暂未开放") }
+        menuItem("设置") { showSettings() }
         menuItem("备份与恢复") { showBackup() }
         content.addView(View(this).apply { setBackgroundColor(getColor(R.color.note_line)) },
             LinearLayout.LayoutParams(-1, dp(1)).apply {
@@ -284,6 +327,84 @@ class MainActivity : AppCompatActivity() {
         menuItem("按创建时间排序", !sortByModified) { selectSortOrder(false) }
         menuItem("按修改时间排序", sortByModified) { selectSortOrder(true) }
         popup.showAsDropDown(anchor, 0, dp(4), Gravity.END)
+    }
+
+    private fun showSettings() {
+        settingsOpen = true
+        notesHome = null
+        folderScroll = folderBar?.scrollX ?: folderScroll
+        folderBar = null
+        root.removeAllViews()
+        root.addView(row().apply {
+            addView(iconButton(R.drawable.ic_note_back, "返回") { showHome() })
+            addView(label("设置", 22, true))
+        })
+        val content = column().apply { setPadding(dp(8), dp(16), dp(8), dp(12)) }
+        root.addView(ScrollView(this).apply { addView(content) })
+        content.addView(label("保存方式", 14, true).apply {
+            setPadding(dp(12), 0, 0, dp(10))
+            setTextColor(getColor(R.color.note_muted))
+            ViewCompat.setAccessibilityHeading(this, true)
+        })
+        val group = android.widget.RadioGroup(this).apply {
+            background = rounded(R.color.note_surface, 16)
+            clipToOutline = true
+        }
+        content.addView(group)
+        fun option(title: String, detail: String, automatic: Boolean) {
+            val text = android.text.SpannableString("$title\n$detail").apply {
+                setSpan(android.text.style.RelativeSizeSpan(0.82f), title.length + 1, length, 0)
+                setSpan(android.text.style.ForegroundColorSpan(getColor(R.color.note_muted)), title.length + 1, length, 0)
+            }
+            group.addView(android.widget.RadioButton(this).apply {
+                id = View.generateViewId()
+                tag = automatic
+                this.text = text
+                textSize = 16f
+                setTextColor(getColor(R.color.note_ink))
+                setPadding(dp(12), dp(15), dp(12), dp(15))
+                isChecked = automaticSave == automatic
+            }, android.widget.RadioGroup.LayoutParams(-1, -2))
+        }
+        group.setPadding(dp(14), dp(2), dp(8), dp(2))
+        option("手动保存", "点击编辑页右上角的勾号保存", false)
+        group.addView(View(this).apply { setBackgroundColor(getColor(R.color.note_line)) },
+            android.widget.RadioGroup.LayoutParams(-1, dp(1)).apply { marginStart = dp(44); marginEnd = dp(10) })
+        option("即时保存", "输入后自动保存，返回时也会保存", true)
+        group.setOnCheckedChangeListener { _, id ->
+            val choice = group.findViewById<View>(id)?.tag as? Boolean ?: return@setOnCheckedChangeListener
+            interfacePreferences.edit().putBoolean("automaticSave", choice).apply()
+        }
+        content.addView(label("字体大小", 14, true).apply {
+            setPadding(dp(12), dp(22), 0, dp(10))
+            setTextColor(getColor(R.color.note_muted))
+            ViewCompat.setAccessibilityHeading(this, true)
+        })
+        val sizes = android.widget.RadioGroup(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(R.color.note_surface, 16)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+        }
+        val currentScale = interfacePreferences.getFloat("fontScale", 1f)
+        for ((name, scale) in listOf("小" to 0.88f, "中" to 1f, "大" to 1.15f)) {
+            sizes.addView(android.widget.RadioButton(this).apply {
+                id = View.generateViewId()
+                tag = scale
+                text = name
+                textSize = 16f
+                minimumHeight = dp(48)
+                setTextColor(getColor(R.color.note_ink))
+                isChecked = currentScale == scale
+            }, android.widget.RadioGroup.LayoutParams(0, -2, 1f))
+        }
+        sizes.setOnCheckedChangeListener { _, id ->
+            val scale = sizes.findViewById<View>(id)?.tag as? Float ?: return@setOnCheckedChangeListener
+            if (scale != currentScale) {
+                interfacePreferences.edit().putFloat("fontScale", scale).apply()
+                recreate()
+            }
+        }
+        content.addView(sizes)
     }
 
     private fun selectSortOrder(byModified: Boolean) {
@@ -716,9 +837,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private inner class NoteCard : LinearLayout(this@MainActivity) {
-        private val title = previewLine(18, bold = true)
-        private val summary = previewLine(14)
-        private val timestamp = previewLine(12)
+        private val title = previewLine(16, bold = true)
+        private val summary = previewLine(13)
+        private val timestamp = previewLine(11)
         private val pin = ImageView(context).apply {
             setImageResource(R.drawable.ic_note_pin)
             imageTintList = ColorStateList.valueOf(getColor(R.color.note_action))
@@ -738,10 +859,16 @@ class MainActivity : AppCompatActivity() {
         private var imageJob: Future<*>? = null
 
         init {
-            layoutParams = RecyclerView.LayoutParams(-1, -2).apply { bottomMargin = dp(9) }
+            val scale = interfacePreferences.getFloat("fontScale", 1f)
+            val compact = scale < 1f
+            val large = scale > 1f
+            val vertical = dp(if (compact) 8 else if (large) 14 else 11)
+            layoutParams = RecyclerView.LayoutParams(-1, -2).apply {
+                bottomMargin = dp(if (compact) 6 else if (large) 11 else 8)
+            }
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(96)
-            setPadding(dp(16), dp(12), dp(14), dp(12))
+            minimumHeight = dp(if (compact) 76 else if (large) 102 else 88)
+            setPadding(dp(16), vertical, dp(14), vertical)
             background = fill
             foreground = touchBackground(android.R.color.transparent, 18)
             clipToOutline = true
@@ -751,7 +878,7 @@ class MainActivity : AppCompatActivity() {
                 addView(row().apply {
                     addView(timestamp)
                     addView(pin, LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginStart = dp(4) })
-                }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(5) })
+                }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(if (compact) 7 else if (large) 10 else 8) })
             }, LinearLayout.LayoutParams(0, -2, 1f))
             addView(thumbnail.apply {
                 background = rounded(R.color.note_selection, 10)
@@ -896,7 +1023,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun edit(note: Note) {
-        draft = Draft(note)
+        draft = Draft(note, notes.none { it.id == note.id })
         showEditor()
     }
 
@@ -911,12 +1038,17 @@ class MainActivity : AppCompatActivity() {
         val header = row()
         header.addView(iconButton(R.drawable.ic_note_back, "返回") { leaveEditor() })
         header.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        val undo = iconButton(R.drawable.ic_note_undo, "撤销") {}
+        val redo = iconButton(R.drawable.ic_note_redo, "恢复") {}
+        header.addView(undo)
+        header.addView(redo)
         if (existing) {
             val more = iconButton(R.drawable.ic_note_more, "更多操作") {}
             more.setOnClickListener {
                 PopupMenu(this, more).apply {
                     menu.add("删除笔记").setOnMenuItemClickListener {
                         confirm("删除这条笔记？", "笔记中的图片也会一起删除。", "删除") {
+                            root.removeCallbacks(pendingSave)
                             runWork("删除失败") { store.deleteNote(current.original.id) }.then {
                                 discardDraft()
                                 load()
@@ -942,7 +1074,7 @@ class MainActivity : AppCompatActivity() {
             bottomMargin = dp(8)
         })
         val title = input("标题", MAX_TITLE, current.title).apply {
-            styleEditorField(24)
+            styleEditorField(22)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
         }.also { content.addView(it) }
         titleField = title
@@ -951,7 +1083,7 @@ class MainActivity : AppCompatActivity() {
         configureEditorBody(body, current)
         val created = SimpleDateFormat("yyyy年M月d日", Locale.SIMPLIFIED_CHINESE)
             .format(Date(current.original.created))
-        val details = label("", 13).apply {
+        val details = label("", 12).apply {
             setTextColor(getColor(R.color.note_muted))
             setPadding(0, 0, 0, dp(6))
         }
@@ -959,17 +1091,79 @@ class MainActivity : AppCompatActivity() {
             details.text = "$created  |  ${editorCharacterCount(text)}字"
         }
         fun updateSave() {
+            if (automaticSave) {
+                save.visibility = View.GONE
+                return
+            }
             save.visibility = if (!existing || current.changed(title.text.toString(), EditorBody.fromEditor(body.text))) {
                 View.VISIBLE
             } else View.GONE
         }
         updateDetails(body.text)
         updateSave()
-        title.doAfterTextChanged { updateSave() }
+        fun inputChanged() {
+            updateSave()
+            if (automaticSave && !leavingEditor) {
+                root.removeCallbacks(pendingSave)
+                root.postDelayed(pendingSave, 300)
+            }
+        }
+        title.doAfterTextChanged { inputChanged() }
         body.doAfterTextChanged {
             updateDetails(it ?: "")
-            updateSave()
+            inputChanged()
         }
+        var replaying = false
+        fun updateHistoryButtons() {
+            undo.isEnabled = current.undo.isNotEmpty()
+            redo.isEnabled = current.redo.isNotEmpty()
+            undo.alpha = if (undo.isEnabled) 1f else 0.32f
+            redo.alpha = if (redo.isEnabled) 1f else 0.32f
+        }
+        fun snapshot(field: EditText) = EditStep(title.text.toString(), EditorBody.fromEditor(body.text),
+            field === title, field.selectionStart, field.selectionEnd)
+        fun watch(field: EditText) {
+            var before: EditStep? = null
+            field.addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {
+                    before = if (replaying) null else snapshot(field)
+                }
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    val previous = before ?: return
+                    before = null
+                    if (previous.title == title.text.toString() && previous.body == EditorBody.fromEditor(body.text)) return
+                    current.undo.addLast(previous)
+                    if (current.undo.size > 80) current.undo.removeFirst()
+                    current.redo.clear()
+                    updateHistoryButtons()
+                }
+            })
+        }
+        fun replay(from: ArrayDeque<EditStep>, to: ArrayDeque<EditStep>) {
+            val step = from.removeLastOrNull() ?: return
+            val field = if (step.inTitle) title else body
+            to.addLast(snapshot(field))
+            replaying = true
+            try {
+                if (title.text.toString() != step.title) title.setText(step.title)
+                if (EditorBody.fromEditor(body.text) != step.body) {
+                    body.setText(step.body.toSpannable { imageSpan(body, it) }.apply { ensureImageLines() },
+                        TextView.BufferType.EDITABLE)
+                    spansIn(body).forEach { loadInlineImage(body, current.original.id, it) }
+                }
+                field.requestFocus()
+                field.setSelection(step.start.coerceIn(0, field.length()), step.end.coerceIn(0, field.length()))
+            } finally {
+                replaying = false
+                updateHistoryButtons()
+            }
+        }
+        watch(title)
+        watch(body)
+        undo.setOnClickListener { replay(current.undo, current.redo) }
+        redo.setOnClickListener { replay(current.redo, current.undo) }
+        updateHistoryButtons()
         content.addView(details)
         content.addView(body, LinearLayout.LayoutParams(-1, -2).apply {
             marginStart = -dp(12)
@@ -978,7 +1172,8 @@ class MainActivity : AppCompatActivity() {
         content.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
         val lastEdited = SimpleDateFormat("yyyy年M月d日 HH:mm", Locale.SIMPLIFIED_CHINESE)
             .format(Date(current.original.updated))
-        content.addView(label("最后编辑于 $lastEdited", 12).apply {
+        content.addView(label("最后编辑于 $lastEdited", 11).apply {
+            editedLabel = this
             setTextColor(getColor(R.color.note_muted))
             setPadding(0, dp(12), 0, 0)
         })
@@ -1051,7 +1246,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun configureEditorBody(field: EditText, draft: Draft) {
-        field.styleEditorField(17)
+        field.styleEditorField(16)
         field.setPadding(dp(16), field.paddingTop, dp(16), field.paddingBottom)
         field.setLineSpacing(dp(5).toFloat(), 1f)
         field.setText(draft.body.toSpannable { imageSpan(field, it) }.apply { ensureImageLines() },
@@ -1247,17 +1442,7 @@ class MainActivity : AppCompatActivity() {
             message("请先写点内容或添加图片")
             return
         }
-        val inputs = current.body.images.map { (_, image) ->
-            when (image) {
-                is EditorImage.Saved -> NoteImageWrite.Existing(image.attachment)
-                is EditorImage.Picked -> NoteImageWrite.New {
-                    val bytes = contentResolver.openInputStream(image.uri)?.use { it.readLimited(MAX_IMAGE_BYTES) }
-                        ?: error("无法读取所选图片")
-                    decode(ImageDecoder.createSource(ByteBuffer.wrap(bytes)), 64).recycle()
-                    bytes
-                }
-            }
-        }
+        val inputs = imageWrites(current.body)
         val sources = current.body.images.map { it.image }
         runWork("保存失败") { store.saveNote(note, inputs) }.then { attachments ->
             sources.zip(attachments).forEach { (source, attachment) ->
@@ -1271,7 +1456,75 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun imageWrites(body: EditorBody, saved: Map<EditorImage, Attachment> = emptyMap()) = body.images.map { (_, image) ->
+            saved[image]?.let { return@map NoteImageWrite.Existing(it) }
+            when (image) {
+                is EditorImage.Saved -> NoteImageWrite.Existing(image.attachment)
+                is EditorImage.Picked -> NoteImageWrite.New {
+                    val bytes = contentResolver.openInputStream(image.uri)?.use { it.readLimited(MAX_IMAGE_BYTES) }
+                        ?: error("无法读取所选图片")
+                    decode(ImageDecoder.createSource(ByteBuffer.wrap(bytes)), 64).recycle()
+                    bytes
+                }
+            }
+        }
+
+    private fun saveAutomatically(exit: Boolean = false) {
+        val current = draft ?: return
+        captureDraft()
+        val title = current.title
+        val body = current.body
+        if (exit) {
+            leavingEditor = true
+            progress.visibility = View.VISIBLE
+            busy = true
+        }
+        worker.execute {
+            val result = runCatching {
+                val previous = current.storedNote
+                if (current.isNew && title.isBlank() && body.text.isBlank() && body.images.isEmpty()) {
+                    if (previous != null) store.deleteNote(current.original.id)
+                    current.storedNote = null
+                } else if (previous?.title != title || current.storedBody != body || (exit && previous.images.toSet() != current.sessionImages)) {
+                    require(body.text.length <= MAX_BODY) { "正文过长" }
+                    val known = current.storedBody.images.map { it.image }.zip(previous?.images.orEmpty()).toMap()
+                    val note = current.original.copy(title = title, body = body.text,
+                        images = if (exit) current.sessionImages.toList() else emptyList(), imageOffsets = body.images.map { it.offset }.ifEmpty { null },
+                        updated = if (current.changed(title, body)) System.currentTimeMillis() else current.original.updated)
+                    current.storedNote = note.copy(images = store.saveNote(note, imageWrites(body, known)).also { current.sessionImages.addAll(it) })
+                }
+                current.storedBody = body
+                current.storedNote
+            }
+            runOnUiThread {
+                if (isDestroyed || draft !== current) return@runOnUiThread
+                if (exit) {
+                    leavingEditor = false
+                    busy = false
+                    progress.visibility = View.GONE
+                }
+                result.onSuccess { saved ->
+                    notes = notes.filterNot { it.id == current.original.id } + listOfNotNull(saved)
+                    saved?.let {
+                        val time = SimpleDateFormat("yyyy年M月d日 HH:mm", Locale.SIMPLIFIED_CHINESE).format(Date(it.updated))
+                        editedLabel?.text = "最后编辑于 $time"
+                    }
+                    if (exit) {
+                        discardDraft()
+                        if (searching) showSearch() else showHome()
+                    }
+                }.onFailure { message("保存失败：${it.localizedMessage}") }
+            }
+        }
+    }
+
     private fun leaveEditor() {
+        if (automaticSave) {
+            if (leavingEditor) return
+            root.removeCallbacks(pendingSave)
+            saveAutomatically(exit = true)
+            return
+        }
         captureDraft()
         fun returnToList() {
             discardDraft()
@@ -1285,6 +1538,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun discardDraft() {
+        root.removeCallbacks(pendingSave)
         draft = null
         getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(root.windowToken, 0)
     }
@@ -1676,6 +1930,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val UNCATEGORIZED = ""
+        private var imagesReconciled = false // Accessed on the serial database worker.
         private val worker = Executors.newSingleThreadExecutor()
         private val imageWorker = Executors.newSingleThreadExecutor()
     }

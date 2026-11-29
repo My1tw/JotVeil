@@ -17,8 +17,20 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val signingDirectory = File(System.getProperty("user.home"), ".android/jotveil-release")
+    val releaseCredentials = signingDirectory.resolve("release.password")
+    if (releaseCredentials.isFile) {
+        signingConfigs.create("publication") {
+            storeFile = signingDirectory.resolve("jotveil.p12")
+            storeType = "PKCS12"
+            storePassword = releaseCredentials.readText().trim()
+            keyAlias = "jotveil"
+            keyPassword = storePassword
+        }
+    }
     buildTypes {
         release {
+            signingConfig = signingConfigs.findByName("publication")
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

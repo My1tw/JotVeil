@@ -13,3 +13,28 @@
 .externalNativeBuild
 .cxx
 local.properties
+.kotlin/
+
+# Local signing credentials
+*.jks
+*.keystore
+*.p12
+*.pfx
+release.password
+keystore.properties
+signing.properties
+
+# Local note data and migration archives
+*.bak
+*.zip
+*.db
+*.db-wal
+*.db-shm
+
+# Android distribution artifacts
+*.apk
+*.aab
+*.idsig
+
+# Local launcher artwork originals
+/icon.png

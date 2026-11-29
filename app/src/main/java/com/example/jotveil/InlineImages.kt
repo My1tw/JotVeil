@@ -16,7 +16,7 @@ import android.text.style.UpdateAppearance
 
 internal sealed interface EditorImage {
     data class Saved(val attachment: Attachment) : EditorImage
-    data class Picked(val uri: Uri) : EditorImage
+    data class Picked(val uri: Uri, val insertionId: String = newId()) : EditorImage
 }
 
 internal data class PositionedImage(val offset: Int, val image: EditorImage)

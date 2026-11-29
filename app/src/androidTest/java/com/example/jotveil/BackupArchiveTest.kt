@@ -24,6 +24,78 @@ import java.util.zip.ZipOutputStream
 @RunWith(AndroidJUnit4::class)
 class BackupArchiveTest {
     @Test
+    fun upgradesExistingNotesAndReadsThemOnNextColdStart() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val alias = newId()
+        val directory = File(context.cacheDir, alias)
+        val sandbox = isolated(context, directory)
+        val notes = List(119) { index ->
+            val id = newId()
+            Note(id, id, title = "Note $index", body = "Example ".repeat(80), created = index.toLong())
+        }
+        try {
+            val crypto = VaultCrypto.device(false, alias)
+            val file = File(sandbox.noBackupFilesDir, "jotveil.db")
+            android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(file, null).use { db ->
+                db.execSQL("CREATE TABLE notes (id TEXT PRIMARY KEY, origin TEXT NOT NULL, value BLOB NOT NULL)")
+                db.version = 2
+                for (note in notes) db.execSQL("INSERT INTO notes VALUES (?, ?, ?)",
+                    arrayOf(note.id, note.origin, crypto.seal(note.encode(), "note:${note.id}")))
+            }
+            fun readElapsed(): Long {
+                val start = SystemClock.elapsedRealtime()
+                NoteStore(sandbox, alias).use { store ->
+                    assertEquals(notes.reversed(), store.notes())
+                }
+                return SystemClock.elapsedRealtime() - start
+            }
+            val upgradeMs = readElapsed()
+            val reopenMs = readElapsed()
+            android.util.Log.i("JotVeilTiming", "119 notes migration: $upgradeMs ms, reopen: $reopenMs ms")
+        } finally {
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias)
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun repairsRepeatedImagesBeforeCollectingUnusedParts() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val alias = newId()
+        val directory = File(context.cacheDir, alias)
+        try {
+            NoteStore(isolated(context, directory), alias).use { store ->
+                val id = newId()
+                val data = byteArrayOf(1, 2, 3)
+                val note = Note(id, id, body = "abc")
+                val original = store.saveNote(note, emptyList(), listOf({ data })).single()
+                val legacy = note.copy(images = listOf(original, original), imageOffsets = listOf(0, 2))
+                val crypto = VaultCrypto.device(true, alias)
+                store.writableDatabase.update("notes", ContentValues().apply {
+                    put("key_version", 0)
+                    put("value", crypto.seal(legacy.encode(), "note:$id"))
+                }, "id = ?", arrayOf(id))
+                val unused = original.copy(id = newId())
+                store.putImage(id, unused, data)
+                store.reconcileImages()
+                val restored = store.notes().single()
+                assertEquals(legacy.imageOffsets, restored.imageOffsets)
+                assertEquals(legacy.updated, restored.updated)
+                assertEquals(2, restored.images.distinctBy { it.id }.size)
+                restored.images.forEach { assertArrayEquals(data, store.image(id, it)) }
+                assertTrue(runCatching { store.image(id, unused) }.isFailure)
+                store.reconcileImages()
+                assertEquals(restored, store.notes().single())
+                val uri = android.net.Uri.parse("content://photos/1")
+                assertFalse(EditorImage.Picked(uri) == EditorImage.Picked(uri))
+            }
+        } finally {
+            KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(alias)
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test
     fun readsLegacyAndNewImageRowsWithoutChangingTheOriginalBytes() {
         ActivityScenario.launch(MainActivity::class.java).use {
             val context = InstrumentationRegistry.getInstrumentation().targetContext

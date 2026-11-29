@@ -15,7 +15,7 @@ internal sealed interface NoteImageWrite {
 }
 
 internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1") : SQLiteOpenHelper(
-    context, File(context.noBackupFilesDir, "jotveil.db").absolutePath, null, 2
+    context, File(context.noBackupFilesDir, "jotveil.db").absolutePath, null, 3
 ) {
     init {
         setWriteAheadLoggingEnabled(true)
@@ -25,11 +25,33 @@ internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1
         VaultCrypto.device(File(context.noBackupFilesDir, "jotveil.db").exists(), keyAlias)
     }
 
+    private val noteCipher by lazy {
+        val wrapped = readableDatabase.rawQuery("SELECT value FROM note_key", null).use {
+            check(it.moveToFirst())
+            it.getBlob(0)
+        }
+        val key = vault.open(wrapped, "notes:data-key")
+        try { VaultCrypto(SecretKeySpec(key, "AES")) } finally { key.fill(0) }
+    }
+
+    private fun addNoteKey(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE notes ADD COLUMN key_version INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("CREATE TABLE note_key (value BLOB NOT NULL)")
+        val key = ByteArray(32).apply { random.nextBytes(this) }
+        try {
+            db.execSQL("INSERT INTO note_key(value) VALUES (?)", arrayOf(vault.seal(key, "notes:data-key")))
+        } finally { key.fill(0) }
+    }
+
+    private fun openNote(data: ByteArray, id: String, version: Int) =
+        (if (version == 0) vault else noteCipher).open(data, "note:$id")
+
     override fun onConfigure(db: SQLiteDatabase) = db.setForeignKeyConstraintsEnabled(true)
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE categories (id TEXT PRIMARY KEY, value BLOB NOT NULL, pinned BLOB)")
         db.execSQL("CREATE TABLE notes (id TEXT PRIMARY KEY, origin TEXT NOT NULL, value BLOB NOT NULL)")
+        addNoteKey(db)
         db.execSQL("CREATE INDEX notes_origin ON notes(origin)")
         db.execSQL("""
             CREATE TABLE images (
@@ -43,8 +65,9 @@ internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        check(oldVersion == 1 && newVersion == 2) { "不支持的数据库版本" }
-        db.execSQL("ALTER TABLE categories ADD COLUMN pinned BLOB")
+        check(oldVersion in 1..2 && newVersion == 3) { "不支持的数据库版本" }
+        if (oldVersion == 1) db.execSQL("ALTER TABLE categories ADD COLUMN pinned BLOB")
+        addNoteKey(db)
     }
 
     fun <T> transaction(action: () -> T): T {
@@ -110,26 +133,70 @@ internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1
     }
 
     fun notes(origin: String? = null): List<Note> {
-        val crypto = vault
+        vault
+        val legacy = mutableListOf<Pair<Note, ByteArray>>()
         val selection = if (origin == null) "" else " WHERE origin = ?"
         return readableDatabase.rawQuery(
-            "SELECT id, value FROM notes$selection", origin?.let { arrayOf(it) }
+            "SELECT id, value, key_version FROM notes$selection", origin?.let { arrayOf(it) }
         ).use { cursor ->
             buildList {
                 while (cursor.moveToNext()) {
-                    val note = Note.decode(crypto.open(cursor.getBlob(1), "note:${cursor.getString(0)}"))
+                    val encrypted = cursor.getBlob(1)
+                    val version = cursor.getInt(2)
+                    val note = Note.decode(openNote(encrypted, cursor.getString(0), version))
+                    if (version == 0) legacy.add(note to encrypted)
                     check(note.id == cursor.getString(0))
                     add(note)
                 }
             }.sortedWith(compareByDescending<Note> { it.pinnedAt != 0L }.thenByDescending { it.created })
+        }.also {
+            if (legacy.isNotEmpty()) transaction {
+                for ((note, encrypted) in legacy) {
+                    writableDatabase.execSQL("UPDATE notes SET value=?, key_version=1 WHERE id=? AND key_version=0 AND value=?",
+                        arrayOf(noteCipher.seal(note.encode(), "note:${note.id}"), note.id, encrypted))
+                }
+            }
+        }
+    }
+
+    // Run before the first editor opens. Live editors may still undo an image deletion.
+    fun reconcileImages() = transaction {
+        val db = writableDatabase
+        val ids = db.rawQuery("SELECT DISTINCT note FROM images", null).use { cursor ->
+            buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
+        }
+        for (id in ids) {
+            val note = db.rawQuery("SELECT value, key_version FROM notes WHERE id = ?", arrayOf(id)).use { cursor ->
+                if (!cursor.moveToFirst()) null else try {
+                    Note.decode(openNote(cursor.getBlob(0), id, cursor.getInt(1)), allowRepeatedImages = true)
+                        .takeIf { it.id == id }
+                } catch (failure: Exception) {
+                    null // Unreadable metadata cannot establish which attachments are unused.
+                }
+            } ?: continue
+            val seen = mutableSetOf<String>()
+            val repaired = note.images.map { image ->
+                if (seen.add(image.id)) image else {
+                    val bytes = image(id, image)
+                    image.copy(id = newId()).also { putImage(id, it, bytes) }
+                }
+            }
+            if (repaired != note.images) putNote(note.copy(images = repaired))
+            val keep = repaired.map { it.id }
+            val exclusion = if (keep.isEmpty()) "" else
+                " AND image NOT IN (" + keep.joinToString(",") { "?" } + ")"
+            db.delete("images", "note = ?" + exclusion, (listOf(id) + keep).toTypedArray())
         }
     }
 
     fun putNote(note: Note) {
-        val value = vault.seal(note.encode(), "note:${note.id}")
+        require(note.images.distinctBy { it.id }.size == note.images.size)
+        vault
+        val value = noteCipher.seal(note.encode(), "note:${note.id}")
         val values = ContentValues().apply {
             put("id", note.id)
             put("origin", note.origin)
+            put("key_version", 1)
             put("value", value)
         }
         if (writableDatabase.update("notes", values, "id = ?", arrayOf(note.id)) == 0) {
@@ -161,8 +228,8 @@ internal class NoteStore(context: Context, keyAlias: String = "JotVeil.device.v1
 
     private fun updateNotes(ids: Set<String>, transform: (Note) -> Note) {
         ids.forEach { id ->
-            val note = writableDatabase.rawQuery("SELECT value FROM notes WHERE id = ?", arrayOf(id)).use { cursor ->
-                if (cursor.moveToFirst()) Note.decode(vault.open(cursor.getBlob(0), "note:$id")) else null
+            val note = writableDatabase.rawQuery("SELECT value, key_version FROM notes WHERE id = ?", arrayOf(id)).use { cursor ->
+                if (cursor.moveToFirst()) Note.decode(openNote(cursor.getBlob(0), id, cursor.getInt(1))) else null
             }
             if (note != null) {
                 val updated = transform(note)
